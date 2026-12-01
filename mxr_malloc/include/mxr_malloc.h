@@ -696,7 +696,7 @@ typedef uint32_t mxr_count_t;
   {
     if (bytes > (SIZE_MAX - MXR_ALIGN_MASK))
     {
-      return SIZE_MAX;
+      return 0; /* sentinel: overflow, не валидный выровн. размер */
     }
     return (bytes + MXR_ALIGN_MASK) & ~(size_t)MXR_ALIGN_MASK;
   }
@@ -764,6 +764,9 @@ typedef uint32_t mxr_count_t;
   /* Maximum user payload estimate for current qualifying gaps. Not a reservation. */
   size_t mxr_get_largest_free_block_caps(uint32_t caps);
   size_t mxr_get_allocated_size_caps(uint32_t caps);
+  size_t mxr_get_allocated_total_caps(uint32_t caps);
+  /* Per-block allocated size by pointer (like esp_heap_caps.h). */
+  size_t mxr_get_allocated_size_by_ptr(void *ptr);
 
   /* ESP heap compatibility layer */
   void _heap_caps_free(void *ptr, const char *file, size_t line);
@@ -778,7 +781,8 @@ typedef uint32_t mxr_count_t;
   void *heap_caps_malloc_default(size_t size);
   void *heap_caps_realloc_default(void *ptr, size_t size);
   size_t heap_caps_get_total_size(uint32_t caps);
-  size_t heap_caps_get_allocated_size(uint32_t caps);
+  /* Per-block allocated size, как в esp_heap_caps.h: ищет дескриптор по ptr. */
+  size_t heap_caps_get_allocated_size(void *ptr);
   size_t heap_caps_get_largest_free_block(uint32_t caps);
 
   /* Capability-aware MxR API */
@@ -792,5 +796,6 @@ typedef uint32_t mxr_count_t;
 #ifdef __cplusplus
 }
 #endif
+
 
 

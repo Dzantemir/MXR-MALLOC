@@ -11,10 +11,23 @@ elseif(CONFIG_MXR_INTEGRATION_PORT)
     list(APPEND MXR_SRCS "mxr_heap_compat.c" "mxr_heap_port.c")
 endif()
 
+# FIX(R3): поддержка обеих раскладок: с подкаталогами include/ и ld/
+# и «плоской» (все файлы в корне компонента, как в mxr_malloc_fixed_1.zip).
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/include/mxr_malloc.h")
+    set(_MXR_INC_DIR "include")
+else()
+    set(_MXR_INC_DIR ".")
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/ld/mxr_sections.lf")
+    set(_MXR_LDFRAG "ld/mxr_sections.lf")
+else()
+    set(_MXR_LDFRAG "mxr_sections.lf")
+endif()
+
 idf_component_register(
     SRCS ${MXR_SRCS}
-    INCLUDE_DIRS "include"
-    LDFRAGMENTS "ld/mxr_sections.lf"
+    INCLUDE_DIRS "${_MXR_INC_DIR}"
+    LDFRAGMENTS "${_MXR_LDFRAG}"
     REQUIRES
         log
         newlib
@@ -25,6 +38,18 @@ idf_component_register(
 # ============================================================
 #  2. Compatibility warning
 # ============================================================
+## ВНИМАНИЕ: имя архива libmxr_malloc.a зашито в ld/mxr_sections.lf.
+## Если имя компонента/архива отличается (например mxr-malloc), маппинг
+## .bss.mxriram → iram0_bss молча не применится, и состояние останется в DRAM.
+## При переименовании компонента обновить archive в mxr_sections.lf.
+# FIX(R4): предупреждение имеет смысл только если состояние лежит в IRAM bss
+if(CONFIG_MXR_STATE_IN_IRAM)
+    message(WARNING
+        "MxR-malloc: archive name 'libmxr_malloc.a' is hardcoded in ld/mxr_sections.lf. "
+        "If the component/library name differs, update archive in mxr_sections.lf "
+        "or .bss.mxriram → iram0_bss mapping will silently not apply.")
+endif()
+
 if(CONFIG_MXR_WARN_HEAP_TRACING AND CONFIG_HEAP_TRACING AND CONFIG_MXR_INTEGRATION_WRAP)
     message(WARNING
         "MxR-malloc: CONFIG_HEAP_TRACING is enabled. "
@@ -36,8 +61,16 @@ endif()
 # ============================================================
 #  3. Validate MXR_REGION_CONFIG at configure time (DRAM)
 # ============================================================
-set(_MXR_CFG "${CONFIG_MXR_REGION_CONFIG}")
+string(STRIP "${CONFIG_MXR_REGION_CONFIG}" _MXR_CFG)
 if(_MXR_CFG)
+    # FIX(R5): пустые элементы и ';' пропускались CMake, но C-парсер их отвергает
+    if(_MXR_CFG MATCHES ";" OR _MXR_CFG MATCHES "^," OR _MXR_CFG MATCHES ",$" OR
+       _MXR_CFG MATCHES ",[ \t]*,")
+        message(FATAL_ERROR
+            "MxR-malloc: CONFIG_MXR_REGION_CONFIG='${CONFIG_MXR_REGION_CONFIG}' "
+            "contains an empty entry or ';'. Use '<bytes>-<percent>%' entries "
+            "separated by single commas.")
+    endif()
     string(REPLACE "," ";" _MXR_ENTRIES "${_MXR_CFG}")
     list(LENGTH _MXR_ENTRIES _MXR_DRAM_COUNT)
 
@@ -65,6 +98,9 @@ if(_MXR_CFG)
 
         set(_BOUNDARY ${CMAKE_MATCH_1})
         set(_PCT ${CMAKE_MATCH_2})
+        # Normalize leading zeros so math(EXPR) matches decimal parsing in C.
+        string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _BOUNDARY "${_BOUNDARY}")
+        string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _PCT "${_PCT}")
 
         # FIX(4.2): percent 0..100 для каждой записи
         if(_PCT GREATER 100)
@@ -112,7 +148,8 @@ if(_MXR_CFG)
     list(GET _MXR_ENTRIES 0 _MXR_FIRST_ENTRY)
     string(STRIP "${_MXR_FIRST_ENTRY}" _MXR_FIRST_ENTRY)
     if(_MXR_FIRST_ENTRY MATCHES "^([0-9]+)-")
-        if(CMAKE_MATCH_1 GREATER 4)
+        string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _FIRST_BOUNDARY "${CMAKE_MATCH_1}")
+        if(_FIRST_BOUNDARY GREATER 4)
             message(FATAL_ERROR
                 "MxR-malloc: first DRAM region boundary is ${CMAKE_MATCH_1}, "
                 "must be <= 4. Blocks smaller than ${CMAKE_MATCH_1} bytes "
@@ -124,6 +161,15 @@ if(_MXR_CFG)
         message(FATAL_ERROR
             "MxR-malloc: DRAM region percent sum is ${_MXR_PCT_SUM}%, "
             "must be <= 100%")
+    endif()
+
+    # FIX(R6): если проценты всех, кроме последней записи, уже дают 100%,
+    # последнему региону не остаётся памяти -> C-init откатывается на 1 регион.
+    math(EXPR _MXR_NONLAST_SUM "${_MXR_PCT_SUM} - ${_PCT}")
+    if(_MXR_DRAM_COUNT GREATER 1 AND NOT _MXR_NONLAST_SUM LESS 100)
+        message(FATAL_ERROR
+            "MxR-malloc: DRAM regions before the last one already take "
+            "${_MXR_NONLAST_SUM}%; no memory is left for the last region.")
     endif()
 
     math(EXPR _MXR_REMAINING "100 - ${_MXR_PCT_SUM}")
@@ -147,8 +193,16 @@ endif()
 #  FIX(1.3): валидация только при включённом fallback
 # ============================================================
 if(CONFIG_MXR_USE_IRAM AND CONFIG_MXR_IRAM_FALLBACK_ENABLED)
-    set(_MXR_IRAM_CFG "${CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG}")
+    string(STRIP "${CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG}" _MXR_IRAM_CFG)
     if(_MXR_IRAM_CFG)
+        # FIX(R5): см. DRAM
+        if(_MXR_IRAM_CFG MATCHES ";" OR _MXR_IRAM_CFG MATCHES "^," OR
+           _MXR_IRAM_CFG MATCHES ",$" OR _MXR_IRAM_CFG MATCHES ",[ \t]*,")
+            message(FATAL_ERROR
+                "MxR-malloc: CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG="
+                "'${CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG}' contains an empty "
+                "entry or ';'.")
+        endif()
         string(REPLACE "," ";" _MXR_IRAM_ENTRIES "${_MXR_IRAM_CFG}")
         list(LENGTH _MXR_IRAM_ENTRIES _MXR_IRAM_COUNT)
 
@@ -177,6 +231,8 @@ if(CONFIG_MXR_USE_IRAM AND CONFIG_MXR_IRAM_FALLBACK_ENABLED)
 
             set(_BOUNDARY ${CMAKE_MATCH_1})
             set(_PCT ${CMAKE_MATCH_2})
+            string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _BOUNDARY "${_BOUNDARY}")
+            string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _PCT "${_PCT}")
 
             # FIX(4.2): percent 0..100
             if(_PCT GREATER 100)
@@ -220,7 +276,8 @@ if(CONFIG_MXR_USE_IRAM AND CONFIG_MXR_IRAM_FALLBACK_ENABLED)
         list(GET _MXR_IRAM_ENTRIES 0 _MXR_IRAM_FIRST_ENTRY)
         string(STRIP "${_MXR_IRAM_FIRST_ENTRY}" _MXR_IRAM_FIRST_ENTRY)
         if(_MXR_IRAM_FIRST_ENTRY MATCHES "^([0-9]+)-")
-            if(CMAKE_MATCH_1 GREATER 4)
+            string(REGEX REPLACE "^0+([0-9]+)$" "\\1" _FIRST_IRAM_BOUNDARY "${CMAKE_MATCH_1}")
+            if(_FIRST_IRAM_BOUNDARY GREATER 4)
                 message(FATAL_ERROR
                     "MxR-malloc: first IRAM fallback region boundary is "
                     "${CMAKE_MATCH_1}, must be <= 4.")
@@ -231,6 +288,14 @@ if(CONFIG_MXR_USE_IRAM AND CONFIG_MXR_IRAM_FALLBACK_ENABLED)
             message(FATAL_ERROR
                 "MxR-malloc: IRAM region percent sum is ${_MXR_PCT_SUM}%, "
                 "must be <= 100%")
+        endif()
+
+        # FIX(R6): см. DRAM
+        math(EXPR _MXR_NONLAST_SUM "${_MXR_PCT_SUM} - ${_PCT}")
+        if(_MXR_IRAM_COUNT GREATER 1 AND NOT _MXR_NONLAST_SUM LESS 100)
+            message(FATAL_ERROR
+                "MxR-malloc: IRAM fallback regions before the last one already "
+                "take ${_MXR_NONLAST_SUM}%; no memory is left for the last region.")
         endif()
 
         math(EXPR _MXR_REMAINING "100 - ${_MXR_PCT_SUM}")
@@ -303,6 +368,10 @@ if(CONFIG_MXR_INTEGRATION_WRAP)
             "-Wl,--wrap=calloc"
             "-Wl,--wrap=realloc"
             "-Wl,--wrap=zalloc"
+            "-Wl,--wrap=_malloc_r"
+            "-Wl,--wrap=_free_r"
+            "-Wl,--wrap=_calloc_r"
+            "-Wl,--wrap=_realloc_r"
         )
     endif()
     target_link_libraries(${COMPONENT_LIB} INTERFACE ${MXR_WRAP_FLAGS})
@@ -317,3 +386,4 @@ endif()
 if(CONFIG_MXR_INTEGRATION_COMPAT)
     message(WARNING "MxR-malloc: COMPAT defines heap_caps_* directly. Exclude the stock heap implementation to avoid duplicate symbols; WRAP is the recommended integration.")
 endif()
+

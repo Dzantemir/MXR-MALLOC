@@ -12,3 +12,4 @@ entries:
 archive: libmxr_malloc.a
 entries:
     * (mxr_iram_state)
+

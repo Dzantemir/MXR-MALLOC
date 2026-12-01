@@ -98,9 +98,9 @@ size_t heap_caps_get_total_size(uint32_t caps)
     return mxr_get_total_size_caps(caps);
 }
 
-size_t heap_caps_get_allocated_size(uint32_t caps)
+size_t heap_caps_get_allocated_size(void *ptr)
 {
-    return mxr_get_allocated_size_caps(caps);
+    return mxr_get_allocated_size_by_ptr(ptr);
 }
 
 size_t heap_caps_get_largest_free_block(uint32_t caps)

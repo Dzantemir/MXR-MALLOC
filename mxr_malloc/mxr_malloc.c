@@ -115,12 +115,12 @@ static uint16_t s_dfd_count; /* сколько слотов реально за�
 static uint16_t s_dram_desc_count;
 static uint8_t s_region_count;
 static uint8_t *s_arena_base;
-static uint32_t s_arena_total_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_dram_free_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_dram_min_free_bytes MXR_IRAM_DATA_ATTR;
+static uint32_t s_arena_total_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_dram_free_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_dram_min_free_bytes MXR_STATE_DATA_ATTR;
 /* Historical minimum for DRAM + non-EXEC IRAM fallback, i.e. the aggregate
  * pool used by caps==0 and pure 32-bit/internal queries. */
-static uint32_t s_dram_fb_min_free_bytes MXR_IRAM_DATA_ATTR;
+static uint32_t s_dram_fb_min_free_bytes MXR_STATE_DATA_ATTR;
 static bool s_initialized;
 
 /* Размещение по MXR_STATE_PLACEMENT (см. шапку файла) */
@@ -128,21 +128,21 @@ static mxr_status_t s_stats MXR_STATE_DATA_ATTR;
 
 #ifdef CONFIG_MXR_USE_IRAM
 /* ---- EXEC zone accounting (зона [0, reserve) только для EXEC) ---- */
-static uint32_t s_iram_exec_free_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_exec_min_free_bytes MXR_IRAM_DATA_ATTR;
+static uint32_t s_iram_exec_free_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_exec_min_free_bytes MXR_STATE_DATA_ATTR;
 static uint16_t s_iram_desc_count;
 static bool s_iram_enabled;
 static uint8_t *s_iram_base;
-static uint32_t s_iram_total_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_free_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_min_free_bytes MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_exec_allocs MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_fallback_allocs MXR_IRAM_DATA_ATTR;
+static uint32_t s_iram_total_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_free_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_min_free_bytes MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_exec_allocs MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_fallback_allocs MXR_STATE_DATA_ATTR;
 
 /* ---- IRAM fallback zone + regions ---- */
-static uint32_t s_iram_fb_zone_start MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_fb_zone_total MXR_IRAM_DATA_ATTR;
-static uint32_t s_iram_fb_free_bytes MXR_IRAM_DATA_ATTR;
+static uint32_t s_iram_fb_zone_start MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_fb_zone_total MXR_STATE_DATA_ATTR;
+static uint32_t s_iram_fb_free_bytes MXR_STATE_DATA_ATTR;
 /* Скаляр оставляем всегда (1 байт): нужен в status/dump,
  * при выключенном fallback всегда == 0 */
 static uint8_t s_iram_fb_region_count;
@@ -746,7 +746,7 @@ static void MXR_IRAM_ATTR mxr_iram_desc_remove(int index)
 
 #if MXR_DESC_BINARY_SEARCH_ACTIVE
 /* Аналог mxr_dram_desc_first_after для IRAM-дескрипторов. */
-static uint16_t MXR_IRAM_ATTR mxr_iram_desc_first_after(uint32_t min_off)
+static uint16_t MXR_IRAM_ATTR __attribute__((unused)) mxr_iram_desc_first_after(uint32_t min_off)
 {
     uint16_t left = 0;
     uint16_t right = s_iram_desc_count;
@@ -1116,8 +1116,13 @@ mxr_bins_try_alloc(int region_index, uint32_t bytes,
     for (uint8_t b = b0; b < (uint8_t)MXR_BIN_COUNT; b++)
     {
         uint32_t gl = s_region[region_index].hint_len[b];
-        if (gl < bytes)
+        if (gl == 0)
             continue;
+        if (gl < bytes)
+        {
+            s_stats.quick_fit_hint_misses++;
+            continue;
+        }
         uint32_t use = bytes;
         if (mxr_gap_acceptable(gl, bytes, waste_limit, region_max, &use))
         {
@@ -1546,16 +1551,18 @@ static bool MXR_IRAM_ATTR mxr_dram_table_can_grow_for(uint32_t off_bytes, uint32
         return false;
 
     const uint32_t new_end = s_arena_total_bytes - delta;
+    const int last_r = (int)s_region_count - 1;
+    if ((uint32_t)s_region[last_r].total_bytes < delta ||
+        (uint32_t)s_region[last_r].start_byte > new_end)
+    {
+        return false;
+    }
     if (s_dram_desc_count > 0)
     {
         const mxr_desc_t *last = &s_dram_desc[s_dram_desc_count - 1];
         const uint32_t top_used = mxr_desc_off(last) + mxr_desc_len(last);
         if (top_used > new_end)
             return false;
-    }
-    else if ((uint32_t)s_region[s_region_count - 1].start_byte > new_end)
-    {
-        return false;
     }
 
     /* Candidate must still fit after metadata consumes delta. */
@@ -1694,16 +1701,19 @@ static bool MXR_IRAM_ATTR mxr_iram_table_can_grow_for(uint32_t off_bytes, uint32
         return false;
 
     const uint32_t new_end = s_iram_total_bytes - delta;
+    const int last_r = (int)s_iram_fb_region_count - 1;
+    if ((uint32_t)s_iram_fb_region[last_r].total_bytes < delta ||
+        s_iram_fb_zone_total < delta ||
+        (uint32_t)s_iram_fb_region[last_r].start_byte > new_end)
+    {
+        return false;
+    }
     if (s_iram_desc_count > 0)
     {
         const mxr_desc_t *last = &s_iram_desc[s_iram_desc_count - 1];
         const uint32_t top_used = mxr_desc_off(last) + mxr_desc_len(last);
         if (top_used > new_end)
             return false;
-    }
-    else if ((uint32_t)s_iram_fb_region[s_iram_fb_region_count - 1].start_byte > new_end)
-    {
-        return false;
     }
 
     if (off_bytes > new_end || len_bytes > new_end - off_bytes)
@@ -1811,6 +1821,10 @@ static void MXR_IRAM_ATTR mxr_iram_table_maybe_shrink(void)
     s_iram_fb_region[r].free_bytes += delta;
     if ((uint32_t)s_iram_fb_region[r].free_bytes > (uint32_t)s_iram_fb_region[r].total_bytes)
         s_iram_fb_region[r].free_bytes = s_iram_fb_region[r].total_bytes;
+    uint32_t zone_nf = s_iram_fb_free_bytes + delta;
+    if (zone_nf > s_iram_fb_zone_total)
+        zone_nf = s_iram_fb_zone_total;
+    s_iram_fb_free_bytes = zone_nf;
     s_iram_fb_region[r].largest_cache_valid = 0;
 
     uint32_t nf = s_iram_free_bytes + delta;
@@ -1933,7 +1947,7 @@ static bool MXR_IRAM_ATTR mxr_find_best_free(
         if (gap >= bytes)
         {
             uint32_t waste = gap - bytes;
-            if (waste <= waste_limit)
+            if (waste <= waste_limit || mxr_bgg_relaxed(gap, bytes, waste_limit))
             {
                 *out_off = cur;
                 /* ===== ИСПРАВЛЕНО: ограничение max_bytes ===== */
@@ -1952,7 +1966,7 @@ static bool MXR_IRAM_ATTR mxr_find_best_free(
                 if (out_largest)
                     *out_largest = largest;
                 if (out_largest_exact)
-                    *out_largest_exact = false;
+                    *out_largest_exact = true;
                 return true;
             }
             if (gap < best_gap || (gap == best_gap && cur < best_off))
@@ -2192,7 +2206,7 @@ static bool MXR_IRAM_ATTR mxr_iram_fb_find_free_in_region(
         if (gap >= bytes)
         {
             uint32_t waste = gap - bytes;
-            if (waste <= waste_limit)
+            if (waste <= waste_limit || mxr_bgg_relaxed(gap, bytes, waste_limit))
             {
                 if (preserve_tail_for_growth)
                 {
@@ -2215,6 +2229,7 @@ static bool MXR_IRAM_ATTR mxr_iram_fb_find_free_in_region(
                 }
                 s_stats.best_fit_early_exits++;
                 *out_largest = largest;
+                *out_largest_exact = true;
                 return true;
             }
             if (gap < best_gap || (gap == best_gap && cur > best_off))
@@ -2745,18 +2760,13 @@ static bool MXR_IRAM_ATTR mxr_caps_allow_iram_fallback(uint32_t caps)
     if (caps & MALLOC_CAP_EXEC)
         return false;
 
-    /* 8BIT/DMA/SPIRAM в IRAM нельзя никогда */
-    if (caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM))
+    /* Только caps без битов вне MXR_IRAM_FB_CAPS_DEFAULT (32BIT | INTERNAL)
+     * или caps == 0 допустимы для IRAM fallback; 8BIT/DMA/SPIRAM/неизвестные
+     * биты запрещены. */
+    if ((caps & ~((uint32_t)MXR_IRAM_FB_CAPS_DEFAULT)) != 0)
         return false;
 
-    /* ESP32-совместимость: MALLOC_CAP_INTERNAL = любая внутренняя память
-     * (DRAM или IRAM). Чистый INTERNAL теперь может использовать IRAM fb
-     * точно так же, как 32BIT. При дефолтном порядке DRAM-first INTERNAL
-     * сначала пытается в DRAM и уходит в IRAM только при нехватке DRAM. */
-    if ((caps & MALLOC_CAP_32BIT) || (caps & MALLOC_CAP_INTERNAL) || caps == 0)
-        return true;
-
-    return false;
+    return true;
 #endif
 }
 
@@ -2765,7 +2775,7 @@ static bool MXR_IRAM_ATTR mxr_caps_allow_iram_fallback(uint32_t caps)
  * The reserve is enforced structurally: the fallback zone is
  * [reserve, iram_end), so a dynamic reserve check is not needed.
  */
-static bool MXR_IRAM_ATTR mxr_iram_can_fallback(uint32_t bytes)
+static bool MXR_IRAM_ATTR __attribute__((unused)) mxr_iram_can_fallback(uint32_t bytes)
 {
 #ifndef CONFIG_MXR_IRAM_FALLBACK_ENABLED
     (void)bytes;
@@ -2777,8 +2787,18 @@ static bool MXR_IRAM_ATTR mxr_iram_can_fallback(uint32_t bytes)
     if (s_iram_fb_zone_total == 0)
         return false;
 
-    if (s_iram_desc_count >= CONFIG_MXR_IRAM_MAX_DESC)
+    /* FIX(R1): при IRAM_DESC_DYNAMIC полная таблица ещё не означает отказ:
+     * её можно нарастить (mxr_iram_table_can_grow_for). Прежняя проверка
+     * `count >= cap` без учёта роста навсегда ограничивала IRAM-fallback
+     * размером CONFIG_MXR_DESC_INIT вместо CONFIG_MXR_IRAM_MAX_DESC. */
+#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
+    if (s_iram_desc_count >= s_iram_desc_cap &&
+        !mxr_iram_table_can_grow_for(0, 0))
         return false;
+#else
+    if (s_iram_desc_count >= s_iram_desc_cap)
+        return false;
+#endif
 
     if (CONFIG_MXR_IRAM_FALLBACK_MAX_BYTES != 0)
     {
@@ -2938,6 +2958,13 @@ static bool mxr_init_iram_fb_regions(void)
         }
         if (bytes < (uint32_t)cfg[i].min_bytes)
             bytes = (uint32_t)cfg[i].min_bytes;
+        /* FIX(R2): см. DRAM — округление вверх последнего региона */
+        if (bytes > remaining &&
+            i == (uint8_t)(total - 1) &&
+            remaining >= (uint32_t)cfg[i].min_bytes)
+        {
+            bytes = remaining;
+        }
         if (bytes > remaining)
         {
             ESP_EARLY_LOGE(TAG, "IRAM fb region %u too large: %u > %u",
@@ -2985,7 +3012,7 @@ void mxr_iram_arena_bounds(uint8_t **start, uint8_t **end)
 {
     extern char _iram_end;
 #ifndef CONFIG_SOC_IRAM_SIZE
-#define CONFIG_SOC_IRAM_SIZE 0xC000
+#define CONFIG_SOC_IRAM_SIZE 0x8000
 #endif
     *start = (uint8_t *)(((uint32_t)&_iram_end + 3u) & ~3u);
     *end = (uint8_t *)(0x40100000 + CONFIG_SOC_IRAM_SIZE);
@@ -3032,27 +3059,27 @@ static void mxr_init_iram(void)
 
 #if MXR_IRAM_DESC_DYNAMIC_ACTIVE
     /* Хвост IRAM-арены под таблицу дескрипторов */
+    s_iram_desc = NULL;
+    s_iram_desc_cap = 0;
     {
         uint32_t idesc_bytes =
             (uint32_t)MXR_IRAM_DESC_INIT * (uint32_t)sizeof(mxr_desc_t);
-        if ((uint32_t)bytes <= idesc_bytes + 256u)
+        if ((uint32_t)bytes <= idesc_bytes + 512u || bytes >= 0x00010000)
         {
-            ESP_EARLY_LOGE(TAG, "IRAM arena too small for dynamic desc table, IRAM heap disabled");
-            return; /* s_iram_enabled остаётся false */
+            ESP_EARLY_LOGE(TAG, "IRAM arena size invalid or too small for dynamic desc table, IRAM heap disabled");
+            return; /* s_iram_enabled остаётся false, s_iram_desc_cap = 0 */
         }
         bytes -= idesc_bytes;
         s_iram_desc = (mxr_desc_t *)(start + bytes);
         s_iram_desc_cap = MXR_IRAM_DESC_INIT;
+        mxr_memset4(s_iram_desc, (size_t)s_iram_desc_cap * sizeof(mxr_desc_t));
     }
-#endif
-
+#else
     if (bytes <= 512 || bytes >= 0x00010000)
+    {
+        ESP_EARLY_LOGW(TAG, "IRAM arena too small (%u bytes), IRAM heap disabled", (unsigned)bytes);
         return;
-
-#ifdef CONFIG_MXR_USE_IRAM
-#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
-    mxr_memset4(s_iram_desc, (size_t)s_iram_desc_cap * sizeof(mxr_desc_t));
-#endif
+    }
 #endif
 
     s_iram_base = start;
@@ -3062,6 +3089,7 @@ static void mxr_init_iram(void)
 
     /* Compute fixed fallback zone = [reserve, iram_end) */
     uint32_t reserve = mxr_iram_reserve_bytes();
+    (void)reserve; /* FIX(R8): не используется при выключенном IRAM fallback */
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
     if (reserve >= s_iram_total_bytes)
     {
@@ -3234,7 +3262,8 @@ static void *MXR_IRAM_ATTR mxr_try_cross_region(
         }
         if (!mxr_dram_desc_insert(off_bytes, alloc_bytes, 0))
         {
-            continue;
+            /* Не крутим остальные регионы и не дублируем alloc_fail_table_full */
+            break;
         }
 
         s_region[i].alloc_count++;
@@ -3265,6 +3294,14 @@ static void *MXR_IRAM_ATTR mxr_try_iram_fallback(uint32_t bytes, uint32_t caps)
         return NULL;
     if (!mxr_iram_can_fallback(bytes))
         return NULL;
+
+#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
+    if (s_iram_desc_count >= s_iram_desc_cap && !mxr_iram_table_can_grow_for(0, 0))
+        return NULL;
+#else
+    if (s_iram_desc_count >= s_iram_desc_cap)
+        return NULL;
+#endif
 
     int fb_reg = mxr_iram_fb_region_for_size(bytes);
     uint32_t off_bytes = 0;
@@ -3299,7 +3336,7 @@ static void *MXR_IRAM_ATTR mxr_try_iram_fallback(uint32_t bytes, uint32_t caps)
                 s_stats.iram_fallback_allocs++;
                 return mxr_iram_off_to_ptr(off_bytes + MXR_CANARY_HEAD_BYTES);
             }
-            found = false;
+            return NULL;
         }
     }
 
@@ -3433,6 +3470,7 @@ static void *MXR_IRAM_ATTR mxr_malloc_caps_locked(size_t size, uint32_t caps)
     /* Caller asked for IRAM first (MXR_CAP_PREFER_IRAM) — independent of the
      * global IRAM_FIRST / DRAM_FIRST order. Same eligibility rules as the
      * fallback path (no 8BIT/DMA/EXEC), DRAM below if IRAM has no room. */
+    bool tried_iram = false;
     if (prefer_iram)
     {
         void *iram_ptr = mxr_try_iram_fallback(bytes, caps);
@@ -3442,13 +3480,15 @@ static void *MXR_IRAM_ATTR mxr_malloc_caps_locked(size_t size, uint32_t caps)
             return iram_ptr;
         }
         s_stats.prefer_iram_misses++;
+        tried_iram = true;
     }
 #else
     (void)prefer_iram;
 #endif
 
-#if defined(CONFIG_MXR_USE_IRAM) && defined(CONFIG_MXR_IRAM_FB_ORDER_IRAM_FIRST)
+#if defined(CONFIG_MXR_USE_IRAM) && defined(CONFIG_MXR_IRAM_FALLBACK_ENABLED) && defined(CONFIG_MXR_IRAM_FB_ORDER_IRAM_FIRST)
     /* FIX(2.2): IRAM-first — старое поведение MxR */
+    if (!tried_iram)
     {
         void *iram_ptr = mxr_try_iram_fallback(bytes, caps);
         if (iram_ptr)
@@ -3456,39 +3496,77 @@ static void *MXR_IRAM_ATTR mxr_malloc_caps_locked(size_t size, uint32_t caps)
     }
 #endif
 
-    /* DRAM allocation — Step 1: own size-class region */
-    int region = mxr_region_for_size(bytes, caps);
-
-    if (region >= 0)
+    /* Проверяем возможность вставки в таблицу DRAM до сканирования регионов,
+     * чтобы не накручивать статистику и не делать лишний cross-region скан
+     * при переполненной таблице дескрипторов. */
+    bool dram_table_full = false;
+    bool iram_table_full = false;
+#if MXR_DESC_DYNAMIC_ACTIVE
+    if (s_dram_desc_count >= s_dram_desc_cap && !mxr_dram_table_can_grow_for(0, 0))
+        dram_table_full = true;
+#else
+    if (s_dram_desc_count >= s_dram_desc_cap)
+        dram_table_full = true;
+#endif
+#if defined(CONFIG_MXR_USE_IRAM) && defined(CONFIG_MXR_IRAM_FALLBACK_ENABLED)
+    /* FIX(A2-4): состояние IRAM-таблицы релевантно только для запросов,
+     * которым IRAM-fallback вообще разрешён. Иначе (8BIT/DMA и т.п.) обычный
+     * отказ по нехватке DRAM записывался как table_full, пока IRAM-таблица
+     * была заполнена, и alloc_fail_no_memory не рос. */
+    if (mxr_caps_allow_iram_fallback(caps))
     {
-        uint32_t off_bytes = 0;
-        uint32_t alloc_bytes = bytes;
+#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
+        if (s_iram_desc_count >= s_iram_desc_cap && !mxr_iram_table_can_grow_for(0, 0))
+            iram_table_full = true;
+#else
+        if (s_iram_desc_count >= s_iram_desc_cap)
+            iram_table_full = true;
+#endif
+    }
+#endif
 
-        if (mxr_try_alloc_region(region, bytes, &off_bytes, &alloc_bytes))
+    bool dram_insert_failed = false;
+    if (!dram_table_full)
+    {
+        /* DRAM allocation — Step 1: own size-class region */
+        int region = mxr_region_for_size(bytes, caps);
+
+        if (region >= 0)
         {
-            if (mxr_dram_desc_insert(off_bytes, alloc_bytes, 0))
+            uint32_t off_bytes = 0;
+            uint32_t alloc_bytes = bytes;
+
+            if (mxr_try_alloc_region(region, bytes, &off_bytes, &alloc_bytes))
             {
-                s_region[region].alloc_count++;
-                mxr_canary_write_block(mxr_off_to_ptr(off_bytes), alloc_bytes);
-                mxr_region_hint_after_alloc(region, off_bytes, alloc_bytes);
-                mxr_region_allocated(region, alloc_bytes);
-                return mxr_off_to_ptr(off_bytes + MXR_CANARY_HEAD_BYTES);
+                if (mxr_dram_desc_insert(off_bytes, alloc_bytes, 0))
+                {
+                    s_region[region].alloc_count++;
+                    mxr_canary_write_block(mxr_off_to_ptr(off_bytes), alloc_bytes);
+                    mxr_region_hint_after_alloc(region, off_bytes, alloc_bytes);
+                    mxr_region_allocated(region, alloc_bytes);
+                    return mxr_off_to_ptr(off_bytes + MXR_CANARY_HEAD_BYTES);
+                }
+                dram_insert_failed = true;
             }
         }
-    }
 
-    /* Step 2: cross-region DRAM fallback (last resort) */
+        /* Step 2: cross-region DRAM fallback (last resort) */
 #if defined(CONFIG_MXR_CROSS_REGION_FALLBACK) && \
     defined(CONFIG_MXR_DRAM_CROSS_ENABLED)
-    {
-        void *fallback_ptr = mxr_try_cross_region(bytes, caps, region);
-        if (fallback_ptr)
-            return fallback_ptr;
-    }
+        if (!dram_insert_failed)
+        {
+            void *fallback_ptr = mxr_try_cross_region(bytes, caps, region);
+            if (fallback_ptr)
+                return fallback_ptr;
+        }
 #endif
+    }
 
-#if defined(CONFIG_MXR_USE_IRAM) && defined(CONFIG_MXR_IRAM_FB_ORDER_DRAM_FIRST)
-    /* FIX(2.2): DRAM-first — IRAM только как настоящий fallback */
+#if defined(CONFIG_MXR_USE_IRAM) && defined(CONFIG_MXR_IRAM_FALLBACK_ENABLED) && defined(CONFIG_MXR_IRAM_FB_ORDER_DRAM_FIRST)
+    /* FIX(2.2): DRAM-first — IRAM только как настоящий fallback.
+     * Если PREFER_IRAM уже пытался IRAM-fallback выше, повторный скан
+     * дескрипторов под запретом прерываний — пустая трата времени. */
+    if (!tried_iram)
     {
         void *iram_ptr = mxr_try_iram_fallback(bytes, caps);
         if (iram_ptr)
@@ -3496,7 +3574,14 @@ static void *MXR_IRAM_ATTR mxr_malloc_caps_locked(size_t size, uint32_t caps)
     }
 #endif
 
-    s_stats.alloc_fail_no_memory++;
+    if (dram_table_full || iram_table_full)
+    {
+        s_stats.alloc_fail_table_full++;
+    }
+    else if (!dram_insert_failed)
+    {
+        s_stats.alloc_fail_no_memory++;
+    }
     return NULL;
 }
 
@@ -3688,8 +3773,9 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
     if (!ptr)
         return mxr_malloc_caps(newsize, caps);
 
-    /* The IRAM preference only matters for a fresh block; in-place growth
-     * and region checks below must not see the hint bit. */
+    /* Сохраняем исходный caps с hint для move-пути (свежий блок при перемещении).
+     * In-place проверки ниже работают уже без hint. */
+    uint32_t caps_orig = caps;
     caps &= ~MXR_CAP_PREFER_IRAM;
     if (!s_initialized)
         return NULL;
@@ -3748,7 +3834,8 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
         int index = mxr_dram_desc_find_key(off_bytes);
         if (index < 0)
         {
-            s_stats.invalid_free_attempts++;
+            if (!mxr_dfd_classify(off_bytes, (uint8_t)MXR_ARENA_DRAM))
+                s_stats.invalid_free_attempts++;
             mxr_unlock();
             return NULL;
         }
@@ -3853,7 +3940,7 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
          * сохранности содержимого при этом выполнена ровно. */
         copy_bytes -= MXR_BLOCK_OVERHEAD;
 #endif
-        void *new_ptr = mxr_malloc_caps_locked(newsize, caps);
+        void *new_ptr = mxr_malloc_caps_locked(newsize, caps_orig);
         if (!new_ptr)
         {
             mxr_unlock();
@@ -3878,7 +3965,8 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
         int index = mxr_iram_desc_find_key(off_bytes);
         if (index < 0)
         {
-            s_stats.invalid_free_attempts++;
+            if (!mxr_dfd_classify(off_bytes, (uint8_t)MXR_ARENA_IRAM))
+                s_stats.invalid_free_attempts++;
             mxr_unlock();
             return NULL;
         }
@@ -3955,6 +4043,8 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
             {
                 uint32_t block_end = off_bytes + (uint32_t)old_bytes;
                 uint32_t next_boundary;
+                bool keep_tail = false; /* FIX(A2-3), см. ниже */
+                (void)keep_tail;
                 if (index + 1 < (int)s_iram_desc_count)
                     next_boundary = mxr_desc_off(&s_iram_desc[index + 1]);
                 else
@@ -3975,6 +4065,17 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
                         uint32_t reg_end = mxr_iram_fb_region_end(reg);
                         if (next_boundary > reg_end)
                             next_boundary = reg_end;
+#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
+                        /* FIX(A2-3): паритет с mxr_iram_fb_find_free_in_region():
+                         * физический хвост последнего fb-региона — backing store
+                         * для роста динамической таблицы дескрипторов. malloc там
+                         * не делает anti-sliver расширение «до конца региона»,
+                         * пока таблица может расти; in-place realloc раньше его
+                         * делал и съедал хвост целиком. */
+                        if (reg == (int)s_iram_fb_region_count - 1 &&
+                            mxr_iram_table_can_grow_for(0, 0))
+                            keep_tail = true;
+#endif
                     }
                 }
 #endif
@@ -3986,7 +4087,7 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
                         uint32_t tail = gap - extra;
                         uint32_t actual_new_bytes = new_bytes;
                         /* ===== ИСПРАВЛЕНО: ограничение max_bytes ===== */
-                        bool can_expand = MXR_IS_SLIVER(tail);
+                        bool can_expand = MXR_IS_SLIVER(tail) && !keep_tail;
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
                         if (can_expand && !old_exec)
                         {
@@ -4035,7 +4136,7 @@ void *MXR_IRAM_ALLOC_ATTR mxr_realloc_caps(void *ptr, size_t newsize, uint32_t c
          * сохранности содержимого при этом выполнена ровно. */
         copy_bytes -= MXR_BLOCK_OVERHEAD;
 #endif
-        void *new_ptr = mxr_malloc_caps_locked(newsize, caps);
+        void *new_ptr = mxr_malloc_caps_locked(newsize, caps_orig);
         if (!new_ptr)
         {
             mxr_unlock();
@@ -4184,6 +4285,16 @@ static bool mxr_init_regions_exact(
         }
         if (bytes < (uint32_t)min_b)
             bytes = (uint32_t)min_b;
+        /* FIX(R2): каждый регион округляется вверх до 4 байт, поэтому при
+         * сумме процентов, близкой к 100% (допустимо по Kconfig/CMake),
+         * последний регион мог "не влезть" на несколько байт, и init молча
+         * откатывался на один регион. Последний регион забирает остаток. */
+        if (bytes > remaining_bytes &&
+            i == (uint8_t)(count - 1) &&
+            remaining_bytes >= (uint32_t)min_b)
+        {
+            bytes = remaining_bytes;
+        }
         if (bytes > remaining_bytes)
         {
             ESP_EARLY_LOGE(TAG, "region %u too large", (unsigned)i);
@@ -4383,11 +4494,26 @@ void mxr_dram_arena_bounds(uint8_t **start, uint8_t **end)
     *end = (uint8_t *)0x40000000;
 }
 
+static void mxr_init_body(void);
+
 void mxr_init(void)
 {
-    if (s_initialized)
+    /* Защита от повторного входа во время инициализации (ранний вызов из
+     * другой задачи/ISR). FIX(A2-2): флаг защищает только init «в процессе» и
+     * сбрасывается на ЛЮБОМ выходе из mxr_init_body(). Раньше ранние return
+     * (invalid bounds / арена слишком мала / слишком велика) оставляли
+     * guard == true навсегда, и повторный mxr_init() (например хост-тест
+     * после смены mxr_*_arena_bounds) молча ничего не делал. */
+    static volatile bool mxr_init_guard = false;
+    if (mxr_init_guard || s_initialized)
         return;
+    mxr_init_guard = true;
+    mxr_init_body();
+    mxr_init_guard = false;
+}
 
+static void mxr_init_body(void)
+{
     uint8_t *start = NULL;
     uint8_t *end = NULL;
     mxr_dram_arena_bounds(&start, &end);
@@ -4521,8 +4647,8 @@ void mxr_init(void)
                    "init ok: base=%p bytes=%u dram_desc=%u iram_desc=%u",
                    s_arena_base,
                    (unsigned)s_arena_total_bytes,
-                   (unsigned)CONFIG_MXR_MAX_DESC,
-                   (unsigned)CONFIG_MXR_IRAM_MAX_DESC);
+                   (unsigned)s_dram_desc_cap,
+                   (unsigned)s_stats.iram_desc_capacity);
 }
 
 /* ================================================================
@@ -4777,7 +4903,7 @@ size_t mxr_get_min_free_size_caps(uint32_t caps)
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
     if (s_iram_enabled &&
         (caps & (MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL)) &&
-        !(caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM)))
+        (caps & ~((uint32_t)MXR_IRAM_FB_CAPS_DEFAULT)) == 0)
     {
         const size_t bytes = s_dram_fb_min_free_bytes;
         mxr_unlock();
@@ -5006,6 +5132,14 @@ static size_t mxr_get_largest_free_block_caps_locked(uint32_t caps)
                     largest_user = candidate;
             }
         }
+        /* FIX(A2-1): caps==0 — это НЕ-EXEC пул (DRAM + IRAM fallback), как у
+         * malloc_caps(n,0), free_size(0), total_size(0) и min_free_size(0).
+         * Прежняя отдельная ветка `else if (caps == 0)` добавляла только
+         * EXEC-зону и стояла перед обходом fallback-регионов: largest(0)
+         * показывал размер EXEC (которую без MALLOC_CAP_EXEC не выделить) и
+         * не видел IRAM-fallback, из которого malloc(0 caps) реально берёт
+         * память. Теперь caps==0 идёт в общую ветку ниже; EXEC в итоговый
+         * «любой кэпс» максимум добавляет только mxr_get_largest_user_block_locked(). */
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
         else if (mxr_caps_allow_iram_fallback(caps))
         {
@@ -5084,7 +5218,12 @@ static size_t mxr_get_largest_user_block_locked(void)
 {
     uint32_t largest = (uint32_t)mxr_get_largest_free_block_caps_locked(0);
 #ifdef CONFIG_MXR_USE_IRAM
-    if (s_iram_enabled && s_iram_desc_count < (uint32_t)CONFIG_MXR_IRAM_MAX_DESC)
+    bool iram_desc_available = s_iram_desc_count < s_iram_desc_cap;
+#if MXR_IRAM_DESC_DYNAMIC_ACTIVE
+    if (!iram_desc_available && mxr_iram_table_can_grow_for(0, 0))
+        iram_desc_available = true;
+#endif
+    if (s_iram_enabled && iram_desc_available)
     {
         uint32_t exec_largest = mxr_largest_user_block_from_internal(
             mxr_iram_exec_largest_free());
@@ -5110,6 +5249,7 @@ size_t mxr_get_largest_free_block_caps(uint32_t caps)
  * ================================================================ */
 static size_t mxr_get_total_size_caps_locked(uint32_t caps)
 {
+    caps &= ~MXR_CAP_PREFER_IRAM;
     size_t bytes = 0;
     for (uint8_t i = 0; i < s_region_count; i++)
     {
@@ -5125,17 +5265,7 @@ static size_t mxr_get_total_size_caps_locked(uint32_t caps)
                 bytes += (size_t)mxr_iram_exec_zone_end();
         }
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
-        else if ((caps & MALLOC_CAP_32BIT) &&
-                 !(caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM)))
-        {
-            bytes += (size_t)s_iram_fb_zone_total;
-        }
-        else if ((caps & MALLOC_CAP_INTERNAL) &&
-                 !(caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM)))
-        {
-            bytes += (size_t)s_iram_fb_zone_total;
-        }
-        else if (caps == 0)
+        else if ((caps & ~((uint32_t)MXR_IRAM_FB_CAPS_DEFAULT)) == 0)
         {
             bytes += (size_t)s_iram_fb_zone_total;
         }
@@ -5147,6 +5277,7 @@ static size_t mxr_get_total_size_caps_locked(uint32_t caps)
 
 static size_t mxr_get_free_size_caps_locked(uint32_t caps)
 {
+    caps &= ~MXR_CAP_PREFER_IRAM;
     size_t bytes = 0;
     for (uint8_t i = 0; i < s_region_count; i++)
     {
@@ -5162,19 +5293,7 @@ static size_t mxr_get_free_size_caps_locked(uint32_t caps)
                 bytes += (size_t)s_iram_exec_free_bytes;
         }
 #ifdef CONFIG_MXR_IRAM_FALLBACK_ENABLED
-        else if ((caps & MALLOC_CAP_32BIT) &&
-                 !(caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM)))
-        {
-            for (uint8_t i = 0; i < s_iram_fb_region_count; i++)
-                bytes += (size_t)s_iram_fb_region[i].free_bytes;
-        }
-        else if ((caps & MALLOC_CAP_INTERNAL) &&
-                 !(caps & (MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM)))
-        {
-            for (uint8_t i = 0; i < s_iram_fb_region_count; i++)
-                bytes += (size_t)s_iram_fb_region[i].free_bytes;
-        }
-        else if (caps == 0)
+        else if ((caps & ~((uint32_t)MXR_IRAM_FB_CAPS_DEFAULT)) == 0)
         {
             for (uint8_t i = 0; i < s_iram_fb_region_count; i++)
                 bytes += (size_t)s_iram_fb_region[i].free_bytes;
@@ -5185,7 +5304,45 @@ static size_t mxr_get_free_size_caps_locked(uint32_t caps)
     return bytes;
 }
 
-size_t mxr_get_allocated_size_caps(uint32_t caps)
+/* Поиск дескриптора блока по пользовательскому указателю.
+ * Возвращает размер payload без canary overhead, или 0 если блок не найден. */
+static size_t mxr_get_allocated_size_by_ptr_locked(void *ptr)
+{
+    if (!ptr)
+        return 0;
+
+    /* Пользовательский ptr указывает на +HEAD от начала блока */
+    uint8_t *block_start = (uint8_t *)ptr - MXR_CANARY_HEAD_BYTES;
+
+    /* Поиск в DRAM дескрипторах */
+    for (uint16_t i = 0; i < s_dram_desc_count; i++)
+    {
+        uint32_t off = mxr_desc_off(&s_dram_desc[i]);
+        uint32_t len = mxr_desc_len(&s_dram_desc[i]);
+        if (mxr_off_to_ptr(off) == block_start)
+        {
+            return (len > MXR_BLOCK_OVERHEAD) ? (len - MXR_BLOCK_OVERHEAD) : 0;
+        }
+    }
+
+#ifdef CONFIG_MXR_USE_IRAM
+    /* Поиск в IRAM дескрипторах */
+    for (uint16_t i = 0; i < s_iram_desc_count; i++)
+    {
+        uint32_t off = mxr_desc_off(&s_iram_desc[i]);
+        uint32_t len = mxr_desc_len(&s_iram_desc[i]);
+        if (mxr_iram_off_to_ptr(off) == block_start)
+        {
+            return (len > MXR_BLOCK_OVERHEAD) ? (len - MXR_BLOCK_OVERHEAD) : 0;
+        }
+    }
+#endif
+
+    return 0; /* блок не найден */
+}
+
+/* Агрегат total − free по маске caps (бывшее mxr_get_allocated_size_caps). */
+size_t mxr_get_allocated_total_caps(uint32_t caps)
 {
     if (!s_initialized)
         return 0;
@@ -5194,6 +5351,23 @@ size_t mxr_get_allocated_size_caps(uint32_t caps)
     size_t free_bytes = mxr_get_free_size_caps_locked(caps);
     mxr_unlock();
     return (total > free_bytes) ? (total - free_bytes) : 0;
+}
+
+/* Обратная совместимость: агрегатная функция под старым именем. */
+size_t mxr_get_allocated_size_caps(uint32_t caps)
+{
+    return mxr_get_allocated_total_caps(caps);
+}
+
+/* Public: размер блока по указателю (per-block, как esp_heap_caps.h). */
+size_t mxr_get_allocated_size_by_ptr(void *ptr)
+{
+    if (!ptr || !s_initialized)
+        return 0;
+    mxr_lock();
+    size_t sz = mxr_get_allocated_size_by_ptr_locked(ptr);
+    mxr_unlock();
+    return sz;
 }
 
 /* ================================================================
@@ -5439,7 +5613,7 @@ void mxr_dump(void)
                            (unsigned)fb[i].min_bytes,
                            (int)(fb[i].max_bytes == MXR_REGION_MAX_UNLIMITED
                                      ? -1
-                                     : fb[i].max_bytes),
+                                     : (int)fb[i].max_bytes),
                            (unsigned)fb[i].free_bytes,
                            (unsigned)fb[i].min_free_bytes,
                            (unsigned)fb[i].largest_free_bytes,
@@ -5469,7 +5643,7 @@ void mxr_dump(void)
                        (unsigned)rs[i].min_bytes,
                        (int)(rs[i].max_bytes == MXR_REGION_MAX_UNLIMITED
                                  ? -1
-                                 : rs[i].max_bytes),
+                                 : (int)rs[i].max_bytes),
                        (unsigned)rs[i].free_bytes,
                        (unsigned)rs[i].min_free_bytes,
                        (unsigned)rs[i].largest_free_bytes,
@@ -5536,5 +5710,6 @@ void mxr_get_status(mxr_status_t *status)
     mxr_collect_status_locked(status, true);
     mxr_unlock();
 }
+
 
 

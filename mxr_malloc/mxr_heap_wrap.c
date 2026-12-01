@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "esp_attr.h"
 #include <string.h>
+#include <errno.h>
 #include "esp_log.h"
 
 #ifndef IRAM_ATTR
@@ -94,9 +95,9 @@ size_t __wrap_heap_caps_get_total_size(uint32_t caps)
     return mxr_get_total_size_caps(caps);
 }
 
-size_t __wrap_heap_caps_get_allocated_size(uint32_t caps)
+size_t __wrap_heap_caps_get_allocated_size(void *ptr)
 {
-    return mxr_get_allocated_size_caps(caps);
+    return mxr_get_allocated_size_by_ptr(ptr);
 }
 
 size_t __wrap_heap_caps_get_largest_free_block(uint32_t caps)
@@ -146,7 +147,10 @@ size_t __wrap_esp_get_free_internal_heap_size(void)
 #ifdef CONFIG_MXR_WRAP_LIBC
 void *MXR_WRAP_IRAM __wrap_malloc(size_t n)
 {
-    return mxr_malloc_caps(n, MXR_DEFAULT_CAPS);
+    void *p = mxr_malloc_caps(n, MXR_DEFAULT_CAPS);
+    if (!p)
+        errno = ENOMEM;
+    return p;
 }
 
 void MXR_WRAP_IRAM __wrap_free(void *ptr)
@@ -156,16 +160,64 @@ void MXR_WRAP_IRAM __wrap_free(void *ptr)
 
 void *MXR_WRAP_ALLOC_ATTR __wrap_calloc(size_t c, size_t s)
 {
-    return mxr_calloc_caps(c, s, MXR_DEFAULT_CAPS);
+    void *p = mxr_calloc_caps(c, s, MXR_DEFAULT_CAPS);
+    if (!p)
+        errno = ENOMEM;
+    return p;
 }
 
 void *MXR_WRAP_ALLOC_ATTR __wrap_realloc(void *old_ptr, size_t n)
 {
-    return mxr_realloc_caps(old_ptr, n, MXR_DEFAULT_CAPS);
+    void *p = mxr_realloc_caps(old_ptr, n, MXR_DEFAULT_CAPS);
+    if (!p && !(old_ptr != NULL && n == 0 && MXR_REALLOC_ZERO_FREES))
+        errno = ENOMEM;
+    return p;
 }
 
 void *MXR_WRAP_ALLOC_ATTR __wrap_zalloc(size_t n)
 {
-    return mxr_zalloc_caps(n, MXR_DEFAULT_CAPS);
+    void *p = mxr_zalloc_caps(n, MXR_DEFAULT_CAPS);
+    if (!p)
+        errno = ENOMEM;
+    return p;
 }
+
+/* ================================================================
+ *  Reentrant libc variants (_xxx_r) — FIX(1.1)
+ *  Some SDK/libc code calls _malloc_r/_free_r/_calloc_r/_realloc_r
+ *  directly. Without wraps these bypass MxR entirely.
+ * ================================================================ */
+void *MXR_WRAP_IRAM __wrap__malloc_r(void *reent, size_t n)
+{
+    (void)reent;
+    void *p = mxr_malloc_caps(n, MXR_DEFAULT_CAPS);
+    if (!p)
+        errno = ENOMEM;
+    return p;
+}
+
+void MXR_WRAP_IRAM __wrap__free_r(void *reent, void *ptr)
+{
+    (void)reent;
+    mxr_free(ptr);
+}
+
+void *MXR_WRAP_ALLOC_ATTR __wrap__calloc_r(void *reent, size_t c, size_t s)
+{
+    (void)reent;
+    void *p = mxr_calloc_caps(c, s, MXR_DEFAULT_CAPS);
+    if (!p)
+        errno = ENOMEM;
+    return p;
+}
+
+void *MXR_WRAP_ALLOC_ATTR __wrap__realloc_r(void *reent, void *old_ptr, size_t n)
+{
+    (void)reent;
+    void *p = mxr_realloc_caps(old_ptr, n, MXR_DEFAULT_CAPS);
+    if (!p && !(old_ptr != NULL && n == 0 && MXR_REALLOC_ZERO_FREES))
+        errno = ENOMEM;
+    return p;
+}
+
 #endif /* CONFIG_MXR_WRAP_LIBC */

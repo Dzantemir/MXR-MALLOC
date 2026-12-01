@@ -415,8 +415,9 @@ menu "MxR-Malloc"
             Format is identical to CONFIG_MXR_REGION_CONFIG:
                 <min_bytes>-<percent>%,<min_bytes>-<percent>%,...
 
-            Empty string (default) means a single flat fallback region
-            covering the whole fallback zone (original behavior).
+            An empty string "" creates a single flat fallback region
+            covering the whole fallback zone (smallest/simplest layout if
+            IRAM fallback space is tight).
 
             Examples:
                 ""                    -> single flat fallback region
@@ -1069,3 +1070,4 @@ menu "MxR-Malloc"
     endmenu
 
 endmenu
+
