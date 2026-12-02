@@ -1,6 +1,9 @@
-> **2026-09-29 audit fixes:** see [docs/CHANGES-RU.md](docs/CHANGES-RU.md)
-> and [docs/VALIDATION.md](docs/VALIDATION.md) for changes, reproducible tests,
-> target-build results and the remaining on-device validation requirements.
+> **Audit and validation:** [docs/CHANGES-RU.md](docs/CHANGES-RU.md) describes
+> the 2026-09-29 fixes against their historical baseline;
+> [docs/VALIDATION.md](docs/VALIDATION.md) records the build evidence and what
+> still needs to be tested on hardware. See [Testing](#-testing) for the
+> current checkout's test-script and checksum limitations. The current
+> `Kconfig.projbuild` is authoritative for defaults.
 
 <p align="center">
   <picture>
@@ -13,63 +16,84 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-ESP8266-blue?logo=espressif" alt="Platform"/>
   <img src="https://img.shields.io/badge/SDK-ESP8266--RTOS--SDK-orange" alt="SDK"/>
-  <img src="https://img.shields.io/badge/version-3.2-brightgreen" alt="Version"/>
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License"/>
-  <img src="https://img.shields.io/badge/IRAM--safe-important" alt="IRAM"/>
+  <img src="https://img.shields.io/badge/IRAM--aware-important" alt="IRAM-aware"/>
 </p>
 
 <h1 align="center">⚡ MxR-Malloc</h1>
 
 <p align="center">
   <b>Region-based capability-aware memory allocator for ESP8266</b><br/>
-  Drop-in replacement for the SDK heap with size-class regions, a hard-bound
-  IRAM EXEC zone, region-aware IRAM fallback, anti-sliver expansion,
-  zero-copy descriptors and a Kconfig-selectable, load-store-safe IRAM layout.
+  Capability-aware heap integration with size-class regions, an IRAM EXEC zone,
+  region-aware IRAM fallback, anti-sliver expansion, out-of-band descriptors,
+  and configurable descriptor/state placement.
 </p>
+
+<details>
+<summary>📑 <b>Table of contents</b></summary>
+
+- [Why MxR-Malloc?](#-why-mxr-malloc)
+- [Architecture](#️-architecture)
+- [IRAM safety](#-iram-safety)
+- [Allocation Strategy](#-allocation-strategy)
+- [Optimization and debug features](#-optimization--debug-features-the-optimization-menu)
+- [Cross-region fallback](#-cross-region-fallback)
+- [Quick Start](#-quick-start)
+- [Configuration](#️-configuration)
+- [Integration Modes](#-integration-modes)
+- [API](#-api)
+- [Diagnostics](#-diagnostics)
+- [Known Limitations](#️-known-limitations)
+- [Project Structure](#-project-structure)
+- [Testing](#-testing)
+- [License](#-license)
+- [Acknowledgments](#-acknowledgments)
+
+</details>
 
 ## 🎯 Why MxR-Malloc?
 
-The stock ESP8266 heap is a single linked-list allocator over two flat regions
-(IRAM + DRAM). Every `malloc` walks the entire free-list, fragmentation is
-uncontrolled, and there is no way to reserve fast memory for small objects
-while keeping large contiguous blocks available for DMA / WiFi buffers.
+MxR-Malloc partitions available DRAM and the non-EXEC portion of the IRAM
+arena into configurable size classes. These regions reduce interference between
+different allocation sizes; optional, guarded cross-region fallback can use
+another class when the home region is full. EXEC allocations are restricted to
+the EXEC zone. The component targets **ESP8266 RTOS SDK**; integration and
+memory placement must be checked for the SDK and application being built.
 
-MxR-Malloc splits the DRAM arena into configurable size-class regions and the
-IRAM fallback zone into its own size-class regions. Small allocations never
-fragment the large-block region, and vice-versa. EXEC allocations get a
-dedicated, hard-reserved zone at the start of IRAM.
+| Feature | MxR-Malloc |
+| --- | --- |
+| DRAM / IRAM fallback regions | 1–32 size classes per arena |
+| Placement | Capability-aware DRAM, IRAM fallback and isolated EXEC zone |
+| Gap search | Best-fit search with optional early exit; a binary search can find the region's starting descriptor, then qualifying gaps are scanned |
+| Pointer lookup | Sorted descriptors allow O(log n) lookup; inserting or removing a descriptor may move O(n) entries |
+| Anti-fragmentation | Anti-sliver expansion and per-arena cross-region guards |
+| Fast path | Optional per-DRAM-region quick-fit hint; optional size-class binning |
+| Descriptor metadata | 8 bytes per out-of-band descriptor; static tables reserve their space up front |
+| Ordinary allocation policy | `MXR_DEFAULT_DRAM_ONLY=y` by Kconfig default; byte-addressable DRAM |
+| IRAM state | Configurable placement, 32-bit field guards and a source-level width audit |
+| Placement hint | `MXR_CAP_PREFER_IRAM` requests IRAM first when eligible, with fallback |
+| Diagnostics | Status, per-region queries, configurable dumps and failure counters |
 
-| Feature | Stock SDK | MxR-Malloc |
-| --- | --- | --- |
-| Allocator | Linked-list first-fit | Descriptor gap-search (O(log n) lookup) |
-| DRAM regions | 1 flat | 1–32 configurable size classes |
-| IRAM heap | EXEC only | EXEC zone + region-aware 32-bit fallback |
-| IRAM fallback regions | — | 1–32 configurable size classes |
-| EXEC placement | Anywhere in IRAM | Hard-bound to `[0, reserve)` |
-| Free-block search | O(n) list walk | Sorted descriptor binary search |
-| Best-fit early exit | — | ✅ waste-threshold early exit |
-| Anti-sliver expansion | — | ✅ absorbs tiny leftover gaps |
-| Fragmentation control | ❌ | ✅ per-region isolation |
-| Cross-region fallback | — | ✅ directional, per-arena guards |
-| IRAM-safe hot path | partial | ✅ malloc/free in IRAM |
-| **IRAM byte/half-word access** | silently emulated by an exception handler (see [IRAM safety](#-iram-safety)) | ✅ **impossible by construction**: state is either in DRAM or all-32-bit |
-| Placement audit | ❌ | ✅ `tools/check_iram_widths.py` (CI-friendly) |
-| Per-allocation placement hint | ❌ | ✅ `MXR_CAP_PREFER_IRAM` (soft "IRAM first") |
-| Query cost of free space | O(n) walk | O(1) quick-fit hint, optional binning |
-| Heap tracing compat | ✅ | ⚠️ wrap mode only |
-| Descriptor overhead | 8 B per block header | 8 B per descriptor (out-of-band) |
+There is **no in-band block header** in the normal configuration, but total
+memory overhead is not zero: descriptor tables, static state, alignment and
+anti-sliver expansion consume space. Debug canaries add 8 bytes per block.
 
 ## 🏗️ Architecture
+
+The diagram is illustrative, not the default seven-region layout. Available
+heap starts after the firmware's linked sections and varies with the build.
+Zone offsets below are relative to the allocator's IRAM arena, not the fixed
+`0x40100000` base address.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        ESP8266 Memory Map                           │
 ├─────────────────────────────────────────────────────────────────────┤
 │  0x3FFE8000 ┌───────────────────────────────────────┐               │
-│             │            DRAM  (~80 KB)             │               │
+│             │     DRAM (usable heap varies)          │               │
 │             │  ┌──────┬──────┬──────┬──────┬──────┐ │               │
 │             │  │  R0  │  R1  │  R2  │  R3  │  R4  │ │ ← size classes│
-│             │  │ ≥4B  │≥128B │≥256B │≥512B │≥1280B│ │   from Kconfig│
+│             │  │ ≥4B  │≥128B │≥256B │≥512B │≥1280B│ │   example     │
 │             │  │ 12%  │ 14%  │ 10%  │ 25%  │ rest │ │               │
 │             │  └──────┴──────┴──────┴──────┴──────┘ │               │
 │             │            ↑ _bss_end                 │               │
@@ -102,13 +126,18 @@ dedicated, hard-reserved zone at the start of IRAM.
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-**EXEC zone** — `[0, CONFIG_MXR_IRAM_RESERVE_BYTES)`. EXEC blocks are placed
-**only** inside this zone (hard binding, both on `malloc` and `realloc` grow)
-using first-fit from the start. Setting the reserve to `0` disables EXEC
-allocations entirely (every `MALLOC_CAP_EXEC` request returns `NULL` and
-increments `exec_zone_rejects`).
+**EXEC zone** — when IRAM fallback is enabled, `[0, reserve)` within the IRAM
+arena (the configured reserve is aligned and capped by available IRAM).
+EXEC blocks stay in that zone, including `realloc` growth. With fallback
+enabled, reserve `0` disables EXEC allocations. When fallback is disabled:
 
-**Fallback zone** — `[reserve, iram_end)`. Non-EXEC allocations that carry
+- `MXR_IRAM_EXEC_WHOLE_IF_NO_FB=y` gives the available IRAM arena to EXEC,
+  regardless of the configured reserve (including reserve `0`).
+- With that option `n`, EXEC is limited to the aligned, capped reserve; the
+  rest is excluded from the arena and its statistics. Reserve `0` disables
+  the IRAM arena in this case.
+
+**Fallback zone** — when enabled, `[reserve, iram_end)`. Non-EXEC allocations that carry
 `MALLOC_CAP_32BIT`, `MALLOC_CAP_INTERNAL`, or no caps at all (and do NOT
 carry `8BIT`/`DMA`/`SPIRAM`) live here, split into size-class regions.
 Inside a region the search is **best-fit with early-exit**; among equal gaps
@@ -117,8 +146,9 @@ the chosen gap so that the low-address side stays free for EXEC-adjacent
 usage. `MXR_CAP_PREFER_IRAM` lets a caller ask for IRAM first regardless of
 the global order.
 
-**Descriptor format (8 bytes)** — no in-band headers, zero per-block overhead,
-no coalescing needed, free is an O(log n) binary search:
+**Descriptor format (8 bytes)** — out-of-band metadata, no in-band headers
+and no coalescing pass. Finding a pointer is O(log n); insertion/removal can
+also shift table entries:
 
 ```
 off_flags (uint32_t):   [30..0] offset in bytes from arena base
@@ -130,9 +160,11 @@ len_flags (uint32_t):   [31]    EXEC flag
 
 ### The rule
 
-ESP8266 (LX106) can access IRAM (`0x40100000..`) **only with 32-bit
-loads/stores**. Any 8- or 16-bit access, and any unaligned 32-bit access, is
-not executed by the core — it raises `EXCCAUSE_LOAD_STORE_ERROR`.
+ESP8266 (LX106) IRAM (`0x40100000..`) requires **aligned 32-bit
+loads/stores**. Byte or half-word accesses trigger a load/store error; an
+unaligned word access can instead trigger an alignment exception. These are
+different exception causes [1](https://arduino-esp8266.readthedocs.io/en/latest/exception_causes.html).
+Do not use byte-oriented library functions on IRAM-resident data.
 
 ### Why violations do not crash immediately
 
@@ -150,12 +182,11 @@ then emulates exactly five opcodes — `l8ui`, `l16si`, `l16ui` (loads) and
 `s8i`, `s16i` (stores, implemented as read-modify-write of the containing
 word). Everything else goes to `_xt_ext_panic()`.
 
-So byte/half-word accesses to IRAM **work** — at the cost of a full exception
-per access: register save, opcode decode at `EPC1`, emulation, `EPC1 += 3`,
-`SAR` restore, `rfe`. That happens on a fixed 28-byte handler stack with a
-single re-entry slot, and in MxR-Malloc it happens **inside `mxr_lock()`**,
-i.e. with interrupts disabled. This is latency, not corruption — which is why
-the mistake is easy to ship.
+The checked SDK emulates some byte/half-word accesses via an exception, with
+substantial overhead; unsupported cases can panic. Do not rely on emulation as
+an access contract or as a cache-off safety guarantee. The allocator uses
+critical sections, so unexpected exceptions in the hot path also affect
+interrupt latency. Inspect the final machine code and test on your target.
 
 > Historical note: an earlier revision placed `s_stats`, `s_region[]` and
 > `s_iram_fb_region[]` into IRAM while they still had `bool` / `uint8_t` /
@@ -175,15 +206,18 @@ State objects (`s_stats`, `s_region[]`, `s_iram_fb_region[]`) are declared with
 | Attribute | empty → objects land in `.bss` | `MXR_IRAM_DATA_ATTR` → objects stay in IRAM |
 | Field widths | natural (`bool`/`uint8_t`/`uint16_t`, `COMPACT_TYPES` applies) | forced to 32 bit via `MXR_FIELD_BOOL` / `_U8` / `_U16`; `COMPACT_TYPES` stops applying to `mxr_region_t` / `mxr_status_t` |
 | Size-class typedefs | `uint16_t` under `COMPACT_TYPES` | forced `uint32_t` |
-| Static state bytes¹ | `232 + 44 × (N + M)` in **DRAM** | `256 + 48 × (N + M)` in **IRAM** |
-| Regression barrier | external audit only | `_Static_assert` barrier **fails the build** if any placed field is not 32 bit |
-| Pick it when | DRAM is available and you want the smallest diff | DRAM is scarce (lwIP profiles) and IRAM can absorb ~50–70 B |
+| `s_stats` / region element size¹ | 184 B / 44 B | 204 B / 48 B |
+| Regression barrier | source audit | `_Static_assert` checks selected fields; also run the source audit and inspect the ELF |
+| Pick it when | DRAM is available and compact fields are useful | DRAM is scarce and the linked IRAM layout has enough space |
 
-¹ `N` = DRAM size-class regions, `M` = IRAM fallback regions; measured with
-`MXR_QUICK_FIT_HINT_ENABLE=y`, `MXR_BINNING=n`. Enabling `MXR_BINNING` widens
-`mxr_region_t` by 24 B per region (bin arrays), disabling the quick-fit hint
-shrinks it by 8 B. Example: 4 DRAM regions + 2 fallback regions → variant A
-takes **496 B of DRAM**, variant B takes **544 B of IRAM** (Δ = 48 B).
+¹ With compact types and quick-fit enabled and binning disabled, a 32-bit host
+ABI build measured 184 B / 44 B for DRAM state and 204 B / 48 B for IRAM state.
+The saved Xtensa validation ELF independently contains a 204-byte `s_stats` and
+seven 48-byte elements in each region array; the DRAM-state figures have **not**
+been measured on Xtensa here. These are `mxr_status_t` and one `mxr_region_t`,
+**not the complete static footprint**: descriptor tables, other globals, debug
+options and alignment add memory. Binning replaces one hint with `MXR_BIN_COUNT`
+hints; its additional cost depends on the bin count. Verify your own map/ELF.
 
 Two guard rails in `include/mxr_malloc.h`:
 
@@ -193,7 +227,7 @@ Two guard rails in `include/mxr_malloc.h`:
 #error "CONFIG_MXR_STATE_IN_IRAM requires IRAM descriptor placement ..."
 #endif
 
-/* in variant B every field of a placed type must be one word wide */
+/* in variant B selected fields are checked for word width */
 MXR_ASSERT_WORD_FIELD(mxr_region_t, max_bytes);
 MXR_ASSERT_WORD_FIELD(mxr_status_t, max_active_allocs);
 /* ... */
@@ -212,7 +246,8 @@ field widths **for both placement variants**, follows aliases such as
 path:
 
 ```bash
-python3 tools/check_iram_widths.py mxr_malloc/        # exit 1 if it finds anything
+# From the MXR-MALLOC repository root; exit 1 on findings, 2 on missing input.
+python3 tools/check_iram_widths.py mxr_malloc/
 ```
 
 ```
@@ -225,42 +260,42 @@ python3 tools/check_iram_widths.py mxr_malloc/        # exit 1 if it finds anyth
 ИТОГ: нарушений нет ни в одном проверенном режиме.
 ```
 
-Wire it into the build so the rule cannot silently regress:
+The auditor only checks the source patterns it recognizes; it is not a proof
+of every pointer-derived access or of the compiled instruction widths. To run
+it during CMake configure in a project using the copied component, first copy
+the separate tool to the **project root** (the Quick Start copies only the
+component):
+
+```bash
+mkdir -p tools
+cp "$HOME/MXR-MALLOC/tools/check_iram_widths.py" tools/
+```
+
+Then add this optional check to `components/mxr_malloc/CMakeLists.txt`:
 
 ```cmake
-execute_process(COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_iram_widths.py
-                        ${CMAKE_CURRENT_SOURCE_DIR}
-                RESULT_VARIABLE mxr_audit)
-if(NOT mxr_audit EQUAL 0)
-    message(FATAL_ERROR "MxR IRAM width audit failed (see output above)")
+find_package(PythonInterp 3 REQUIRED)  # available with the SDK's CMake < 4
+set(MXR_WIDTH_AUDIT "${CMAKE_SOURCE_DIR}/tools/check_iram_widths.py")
+execute_process(
+    COMMAND "${PYTHON_EXECUTABLE}" "${MXR_WIDTH_AUDIT}" "${CMAKE_CURRENT_LIST_DIR}"
+    RESULT_VARIABLE mxr_audit
+)
+if(NOT "${mxr_audit}" STREQUAL "0")
+    message(FATAL_ERROR "MxR IRAM width audit failed; see output above")
 endif()
 ```
 
-### See the cost on hardware (5 minutes)
+Adjust the tool path if you vendor it elsewhere; a missing tool also fails
+configuration. Re-run the audit and inspect the target ELF when options,
+compiler or source change.
 
-```c
-static uint32_t v_word __attribute__((section(".iram0.text"), aligned(4)));
-static uint16_t v_half __attribute__((section(".iram0.text"), aligned(4)));
+### Measure on the target
 
-void bench_iram_width(void)
-{
-    volatile int i;
-    uint32_t t0 = system_get_time();
-    for (i = 0; i < 100000; i++) v_word++;      /* legal 32-bit access   */
-    uint32_t word_us = system_get_time() - t0;
-
-    t0 = system_get_time();
-    for (i = 0; i < 100000; i++) v_half++;      /* emulated by the handler */
-    uint32_t half_us = system_get_time() - t0;
-
-    os_printf("IRAM word++: %u us | IRAM half++: %u us | ratio x%.1f\n",
-              word_us, half_us, (double)half_us / (double)(word_us ? word_us : 1));
-}
-```
-
-Expect the half-word loop to be several times slower — each iteration traps
-twice (one `l16ui` load, one `s16i` store). That is the price an unsuspecting
-8/16-bit IRAM field pays on every single access.
+No IRAM-access or allocator lock-latency numbers are claimed for this checkout.
+For a representative measurement, use a development board, inspect the generated
+instructions, prevent benchmark loops from being optimized away, and measure
+with the actual SDK, compiler, WiFi and interrupt load. See the hardware test
+plan in [docs/VALIDATION.md](docs/VALIDATION.md).
 
 ## 🧠 Allocation Strategy
 
@@ -273,7 +308,7 @@ malloc_caps(size, caps)
  ├─ caps & EXEC ?
  │   └─ IRAM only (hard-bound EXEC zone)
  │       ├─ exec_zone_end == 0 ? → REJECT (exec_zone_rejects++)
- │       ├─ first-fit in [0, reserve)
+ │       ├─ first-fit within the configured EXEC zone
  │       ├─ size > zone ? → REJECT (exec_zone_rejects++)
  │       └─ no gap      ? → REJECT (alloc_fail_no_memory++)
  │       └─ found → insert desc (EXEC flag) → return (IRAM)
@@ -321,18 +356,19 @@ trailing gap is absorbed).
 
 ### Best-fit early exit
 
-The free-gap search stops as soon as a gap with
-`waste <= size >> MXR_BEST_FIT_WASTE_SHIFT` is found. Disabling it forces a
-strict best-fit full scan (only an exact-fit gap stops early).
+With early exit enabled, the free-gap search may stop at a gap with
+`waste <= max(4, size >> MXR_BEST_FIT_WASTE_SHIFT)`. Disabling it uses a
+strict best-fit scan (an exact fit can still stop the scan). An optional
+big-gap guard changes the acceptance policy when enabled.
 
 ## ⚡ Optimization & debug features (the `Optimization` menu)
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `MXR_QUICK_FIT_HINT_ENABLE` | **y** | Per-region O(1) hint: caches the largest known gap, so a repeated size query skips the search. Hint fields are always 32-bit. |
-| `MXR_BINNING` | n | Segregated per-bin LRU gap lists inside each region (larger gaps first, near-fit bins first). Requires the quick-fit hint. Adds 24 B per region. |
+| `MXR_QUICK_FIT_HINT_ENABLE` | **y** | Remembers one known-free gap per DRAM region, providing a possible O(1) allocation fast path; it is not necessarily the largest gap. |
+| `MXR_BINNING` | n | One remembered gap per logarithmic size bin, replacing the single hint. Requires quick-fit; storage depends on bin count. |
 | `MXR_BIN_COUNT` | 4 | Number of bins per region (2–8). |
-| `MXR_BIG_GAP_GUARD` | n | Prevents premature carving of large gaps (a “baton” policy): a big gap is only split when the request is big enough. |
+| `MXR_BIG_GAP_GUARD` | n | Allows a relaxed early exit for suitably sized gaps while avoiding premature splitting of disproportionately large gaps. |
 | `MXR_BIG_GAP_MIN` | 1024 | Only gaps ≥ this size are guarded. |
 | `MXR_BIG_GAP_FACTOR_SHIFT` | 2 | Guard ratio: block must be ≥ `gap >> shift`. |
 | `MXR_DESC_DYNAMIC` | n | Descriptor table carved from the DRAM heap tail, grows/shrinks in chunks (needs tables in DRAM). |
@@ -374,42 +410,42 @@ regions first otherwise).
 
 ## 🚀 Quick Start
 
-**1. Add the component**
+**Prerequisites:** an ESP8266 RTOS SDK project and a configured SDK/toolchain.
+The recorded validation used SDK commit
+[`858c7c2`](https://github.com/espressif/ESP8266_RTOS_SDK/tree/858c7c2eb9004691f2c736c64a23715f6ea900c4)
+and Espressif GCC 8.4.0. Other SDK versions and forks require their own checks.
+
+**1. Add the component** (from the root of your existing project):
 
 ```bash
-cd components/
-git clone https://github.com/YOUR_USER/mxr-malloc.git
+# Clone once; choose another destination if this path already exists.
+git clone https://github.com/Dzantemir/MXR-MALLOC.git "$HOME/MXR-MALLOC"
+mkdir -p components
+# Copy the component subdirectory, not the repository root.
+cp -R "$HOME/MXR-MALLOC/mxr_malloc" components/mxr_malloc
 ```
 
-**2. Enable in `menuconfig`**
+Copy into a project that does not already have `components/mxr_malloc`, or
+replace that component deliberately. Keep the component directory named
+`mxr_malloc`: the linker fragment refers to `libmxr_malloc.a`. As an
+alternative, set `EXTRA_COMPONENT_DIRS` to the repository's `mxr_malloc/`
+directory before including the SDK project CMake file.
 
-```
-idf.py menuconfig
-  → Component config
-    → MxR-Malloc
-      → Integration mode: Wrap mode (default & safest)
-      → Region boundaries:      "4-8%,32-10%,64-10%,128-12%,256-10%,512-20%,1024-0%"
-      → IRAM fb region layout:  "4-8%,32-10%,64-10%,128-12%,256-10%,512-20%,1024-0%"
-      → IRAM fallback order:    DRAM first (recommended)
-      → Enable IRAM heap: [*]
-      → IRAM_RESERVE_BYTES: 2048
-      → Descriptor table placement:  DRAM (.bss)         ← or IRAM (.iram0.text)
-      → Allocator state placement:   IRAM — variant B    ← only when tables are in IRAM
-                                      (or DRAM — variant A)
-```
-
-**3. Build & flash**
+**2. Configure and build**
 
 ```bash
-idf.py build flash monitor
+idf.py menuconfig          # open the MxR-Malloc menu
+idf.py build
+idf.py -p YOUR_SERIAL_PORT flash monitor
 ```
 
-At boot you will see:
-
-```
-I (123) mxr_malloc: init ok: base=0x3ffe9a10 bytes=78832 dram_desc=256 iram_desc=128
-I (126) mxr_malloc: IRAM heap ok: base=0x4010a230 bytes=7472 fb_zone=5424 fb_regions=7
-```
+Start with **Wrap** integration and `MXR_DEFAULT_DRAM_ONLY=y`. Review arena
+sizes and all options for the application; Kconfig defaults apply only when
+the project's existing `sdkconfig` has not overridden them. For IRAM-BSS
+placement, check the linker map and startup-zeroed range. Verify wrapper symbols
+and heap behavior in the final ELF rather than assuming all library calls were
+intercepted. `mxr_dump()` can report the resulting allocator state; init logs
+depend on the configured log level.
 
 ## ⚙️ Configuration
 
@@ -428,13 +464,16 @@ CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG="4-8%,32-10%,64-10%,128-12%,256-10%,512-2
 | `32-10%` | Region 1: blocks ≥ 32 bytes, gets 10% |
 | `1024-0%` | Last region: unlimited, absorbs all leftover memory |
 
-- Rules: the last region is always unlimited and absorbs leftover memory;
-- boundaries must be strictly increasing; percent sum ≤ 100; an empty IRAM-fb
-  string yields a single flat fallback region. Validated at CMake configure
-  time (IRAM-fb string is validated only when `MXR_IRAM_FALLBACK_ENABLED=y`).
-- With `MXR_COMPACT_TYPES=y` boundaries must stay ≤ 65535 (CMake checks this),
-  because `max_bytes` is packed into `uint16_t`. In variant B the placed
-  structs use 32-bit fields, so this check is intentionally conservative.
+- The last region has no size-class upper bound and receives remaining arena
+  memory; a zero percentage is allowed only for the last entry.
+- The first boundary must be at most 4; boundaries must remain strictly
+  increasing after 4-byte alignment; percentages sum to at most 100 and
+  non-last entries must leave space for the last region. CMake checks the
+  configured strings (IRAM fallback only when enabled).
+- An empty string selects one flat region. With compact types **and DRAM state**,
+  each aligned boundary must fit in 16 bits: for example, 65534 and 65535
+  round to 65536 and are rejected. The compact-boundary limit is not applied
+  when state is in IRAM and the region fields are 32-bit.
 
 ### Key options
 
@@ -443,13 +482,14 @@ CONFIG_MXR_IRAM_FALLBACK_REGION_CONFIG="4-8%,32-10%,64-10%,128-12%,256-10%,512-2
 | `MXR_MAX_DESC` | 256 | Max DRAM descriptors |
 | `MXR_IRAM_MAX_DESC` | 128 | Max IRAM descriptors |
 | `MXR_COMPACT_TYPES` | y | `uint16_t` for caps/min/max/count (ignored for state structs in variant B) |
-| `MXR_USE_IRAM` | y | Enable IRAM heap |
-| `MXR_IRAM_RESERVE_BYTES` | 2048 | Hard-bound EXEC zone `[0, reserve)`; `0` disables EXEC |
+| `MXR_USE_IRAM` | y if SDK permits IRAM heap | Enable IRAM heap |
+| `MXR_IRAM_RESERVE_BYTES` | 2048 | EXEC reserve; reserve `0` disables EXEC except when whole-IRAM EXEC is selected with fallback off |
 | `MXR_IRAM_FALLBACK_ENABLED` | y | Enable non-EXEC 32-bit/INTERNAL fallback into IRAM |
+| `MXR_DEFAULT_DRAM_ONLY` | y | Ordinary malloc family requests `8BIT \| 32BIT`; explicit caps are unchanged |
 | `MXR_IRAM_FALLBACK_MAX_BYTES` | 0 (∞) | Max non-EXEC block allowed in IRAM fb |
 | `MXR_IRAM_FALLBACK_REGION_CONFIG` | 7-class string | IRAM fb region layout |
 | `MXR_IRAM_FB_ORDER_*` | `DRAM_FIRST` | IRAM-first vs DRAM-first fallback order |
-| `MXR_IRAM_EXEC_WHOLE_IF_NO_FB` | y | Give whole IRAM to EXEC when fallback off |
+| `MXR_IRAM_EXEC_WHOLE_IF_NO_FB` | y (when applicable) | With fallback off, use the whole available IRAM arena for EXEC; otherwise keep only the reserve |
 | `MXR_CROSS_REGION_FALLBACK` | y | Cross-region master switch |
 | `MXR_DRAM_CROSS_ENABLED` | y | DRAM cross-region on/off |
 | `MXR_IRAM_CROSS_ENABLED` | y | IRAM fb cross-region on/off |
@@ -475,54 +515,66 @@ The state placement choice exists **only** when the tables are in IRAM, and
 `MXR_STATE_IN_IRAM` without IRAM tables is a compile-time `#error`. See
 [IRAM safety](#-iram-safety) for the byte counts and the reasoning.
 
-> Static (non-arena) footprint with default options: tables
-> `MXR_MAX_DESC × 8` (+ `MXR_IRAM_MAX_DESC × 8`), state
-> `232 + 44 × (N + M)` B in variant A or `256 + 48 × (N + M)` B in variant B,
-> where `N`/`M` are DRAM/fallback region counts. Enable
-> `MXR_DESC_DYNAMIC` to move the DRAM table into the heap tail instead.
+> Static descriptor tables alone use `MXR_MAX_DESC × 8` bytes plus
+> `MXR_IRAM_MAX_DESC × 8` bytes when IRAM is enabled (3072 bytes at the usual
+> 256/128 defaults). Region arrays, status, other globals, alignment and debug
+> options are additional. Dynamic tables are carved from arena tails instead.
+> Check `idf.py size` and the map file for the selected configuration.
+>
+> The BSS linker fragment names `libmxr_malloc.a`. If the component is renamed,
+> update the fragment and verify that the symbols fall inside the SDK's
+> startup-zeroed IRAM BSS range and before `_iram_end`.
 
 ## 🔌 Integration Modes
 
-**Wrap mode (default, recommended)** — original `heap` component stays in the
-build; linker `--wrap` redirects calls. Pros: no SDK source patch, easy to disable. Validate wrapping/linkage in the final ELF.
+**Wrap mode (Kconfig default, recommended starting point)** keeps the original
+SDK heap in the build and supplies linker `--wrap` flags. For the checked SDK,
+`heap_caps_malloc` is a macro that expands to `_heap_caps_malloc(size, caps,
+file, line)`, which is wrapped as follows:
 
 ```
-heap_caps_malloc()  →  __wrap__heap_caps_malloc()  →  mxr_malloc_caps()
+heap_caps_malloc(...) → _heap_caps_malloc(...) → __wrap__heap_caps_malloc(...) → mxr_malloc_caps(...)
 ```
 
-**Compat mode** — MxR replaces the original heap component. You must exclude
-`heap` from the build graph.
+`--wrap` redirects eligible linker references, not necessarily every call in a
+prebuilt library or every internal same-object call. Inspect the map/final ELF
+and test the actual application. Enable the relevant optional wrap flags for
+heap queries, default-pool functions, system queries and libc calls. Original
+SDK heap tracing is not compatible with the MxR wrap path.
 
-**Port mode** — MxR provides standard libc `malloc`/`free`/`calloc`/`realloc`
-directly.
+**Compat mode** defines the SDK-style `heap_caps_*` implementation directly;
+exclude the conflicting stock heap implementation or duplicate symbols may
+result. **Port mode** supplies the compatibility layer plus standard libc
+`malloc`/`free`/`calloc`/`realloc`/`zalloc`; conflicting SDK heap and libc
+symbols must be excluded. PORT and COMPAT need a complete application link
+check, not just a component compile.
 
-Optional wraps (Wrap mode): `MXR_WRAP_HEAP_QUERY`, `MXR_WRAP_DEFAULT_POOL`,
-`MXR_WRAP_ESP_SYSTEM`, `MXR_WRAP_LIBC`, `MXR_WARN_HEAP_TRACING`.
+Relevant options: `MXR_WRAP_HEAP_QUERY`, `MXR_WRAP_DEFAULT_POOL`,
+`MXR_WRAP_ESP_SYSTEM`, `MXR_WRAP_LIBC`, and the tracing warning
+`MXR_WARN_HEAP_TRACING`. Keep allocation and deallocation within the same
+allocator; mixing pointers from independently active heaps is unsafe.
 
 ## 📦 API
 
 ### Standard heap API (drop-in)
 
-```c
-void  *heap_caps_malloc(size_t size, uint32_t caps);
-void   heap_caps_free(void *ptr);
-void  *heap_caps_calloc(size_t n, size_t size, uint32_t caps);
-void  *heap_caps_realloc(void *ptr, size_t size, uint32_t caps);
-void  *heap_caps_zalloc(size_t size, uint32_t caps);
-size_t heap_caps_get_free_size(uint32_t caps);
-size_t heap_caps_get_minimum_free_size(uint32_t caps);
-size_t heap_caps_get_dram_free_size(void);
-size_t heap_caps_get_total_size(uint32_t caps);
-size_t heap_caps_get_allocated_size(uint32_t caps);
-size_t heap_caps_get_largest_free_block(uint32_t caps);
-```
+Include the SDK's `esp_heap_caps.h` to use `heap_caps_malloc`, `heap_caps_free`,
+`heap_caps_calloc`, `heap_caps_realloc`, `heap_caps_zalloc` and the supported
+heap-query functions. In the checked SDK the allocation names are macros
+around `_heap_caps_*` functions with file/line parameters. In particular,
+`heap_caps_get_allocated_size(void *ptr)` is a **per-pointer** query, not a
+capability-mask total; use `mxr_get_allocated_total_caps(caps)` for the latter.
 
 ### MxR-native API
 
 ```c
 void   mxr_init(void);
-void  *mxr_malloc_caps(size_t size, uint32_t caps);
+void  *mxr_malloc(size_t size);
 void   mxr_free(void *ptr);
+void  *mxr_calloc(size_t count, size_t size);
+void  *mxr_realloc(void *ptr, size_t newsize);
+void  *mxr_zalloc(size_t size);
+void  *mxr_malloc_caps(size_t size, uint32_t caps);
 void  *mxr_calloc_caps(size_t count, size_t size, uint32_t caps);
 void  *mxr_realloc_caps(void *ptr, size_t newsize, uint32_t caps);
 void  *mxr_zalloc_caps(size_t size, uint32_t caps);
@@ -533,9 +585,19 @@ size_t mxr_get_free_size_caps(uint32_t caps);
 size_t mxr_get_min_free_size_caps(uint32_t caps);
 size_t mxr_get_total_size_caps(uint32_t caps);
 size_t mxr_get_largest_free_block_caps(uint32_t caps);
-size_t mxr_get_allocated_size_caps(uint32_t caps);
+size_t mxr_get_allocated_total_caps(uint32_t caps);
+size_t mxr_get_allocated_size_caps(uint32_t caps);  /* compatibility alias */
+size_t mxr_get_allocated_size_by_ptr(void *ptr);
 void   mxr_dump(void);
+void   mxr_dram_arena_bounds(uint8_t **start, uint8_t **end);
+/* Also available when CONFIG_MXR_USE_IRAM is enabled: */
+void   mxr_iram_arena_bounds(uint8_t **start, uint8_t **end);
 ```
+
+The arena-bound functions have weak platform defaults that an application may
+override. `mxr_get_largest_free_block_caps()` is a current estimate of the
+largest qualifying user payload, **not a reservation** or a guarantee that a
+later allocation will succeed. Consult `include/mxr_malloc.h` for the full API.
 
 ### Capability bits
 
@@ -554,9 +616,11 @@ MXR_CAP_PREFER_IRAM  (1u << 20) // MxR-only SOFT placement hint: try IRAM fb fir
 > `8BIT`, `DMA`, `SPIRAM`, or `EXEC`.
 
 > **`MXR_CAP_PREFER_IRAM`** is a preference, not a requirement: the bit is
-> stripped before region matching, so it can never make an allocation fail —
-> if IRAM cannot serve it, the request falls through to DRAM as usual
-> (`prefer_iram_hits` / `prefer_iram_misses` count both outcomes). It is
+> stripped before region matching; if IRAM cannot serve the request, it can
+> fall through to DRAM. The request can still fail for normal resource or
+> capability reasons. `prefer_iram_hits` counts successful preferred IRAM
+> attempts; `prefer_iram_misses` counts failed IRAM attempts, even if the
+> subsequent DRAM allocation also fails. The hint is
 > ignored when the IRAM heap or the fallback zone is disabled, and it is
 > **not** understood by the stock SDK heap (there it makes the request
 > unsatisfiable) — set it only in builds where MxR-Malloc is linked, and only
@@ -573,6 +637,9 @@ MXR_CAP_PREFER_IRAM  (1u << 20) // MxR-only SOFT placement hint: try IRAM fb fir
 | `MXR_DUMP_FULL` | + every descriptor (off/len/iram/exec) |
 
 ### Example output
+
+Illustrative output from a different region layout, not a current benchmark
+or a boot log guaranteed by the default log level:
 
 ```
 I mxr_malloc: MxR dump: initialized=1
@@ -600,7 +667,7 @@ I mxr_malloc: stats: fail_mem=0 fail_table=0 invalid_free=0
 | `exec_allocs` | EXEC allocations served from the EXEC zone |
 | `exec_zone_rejects` | EXEC requests rejected (zone empty / block too large) |
 | `iram_fallback_allocs` | Non-EXEC 32-bit allocations placed in IRAM |
-| `prefer_iram_hits` / `prefer_iram_misses` | `MXR_CAP_PREFER_IRAM` requests served by IRAM / bounced to DRAM |
+| `prefer_iram_hits` / `prefer_iram_misses` | Preferred IRAM attempts that succeeded / failed; a miss can be followed by either DRAM success or overall failure |
 | `cross_region_allocs` | Cross-region placements |
 | `cross_region_guard_rejects` | Cross-region attempts rejected by GUARD / min_bytes guard |
 | `cross_region_skip_fragmented` | Cross-region scans that found no gap |
@@ -617,22 +684,23 @@ I mxr_malloc: stats: fail_mem=0 fail_table=0 invalid_free=0
 
 ## ⚠️ Known Limitations
 
-- **ESP8266 only** — arena limited to ~128 KB by the 31-bit offset field.
+- **Target and memory map** — intended for ESP8266 RTOS SDK. Arena sizes are
+  constrained by the board/linker memory map; descriptor offsets and lengths
+  use 31-bit fields, not a 128 KB format limit. Override weak arena-bound hooks
+  only when the target layout is understood.
 - **No heap tracing** — `CONFIG_HEAP_TRACING` is incompatible with wrap mode.
   CMake will emit a warning if both are enabled.
-- **IRAM access width** — the hardware allows 32-bit accesses only. MxR-Malloc
-  keeps the rule by construction (state is either in DRAM, or all-32-bit in
-  IRAM), but any *new* object you add with `MXR_IRAM_DATA_ATTR` must be
-  word-only. Run `tools/check_iram_widths.py` in CI; in variant B the
-  `_Static_assert` barrier also fails the build. Note that 8/16-bit accesses
-  that do slip through will not crash — the SDK handler emulates them at the
-  cost of a full exception each.
-- **Variant B ignores `COMPACT_TYPES` for `mxr_region_t` / `mxr_status_t`** —
-  that is where its extra ~50–70 B of IRAM goes. Variant A keeps the compact
-  widths but pays in DRAM.
-- **The `≤ 65535` boundary check is conservative** — with `MXR_COMPACT_TYPES=y`
-  CMake rejects region boundaries above 65535 even when variant B would allow
-  them.
+- **IRAM access width** — use aligned 32-bit operations for IRAM data. The
+  placement types and selected-field assertions help enforce this, but do not
+  prove every pointer-derived access or every compiled instruction is safe.
+  Run the width audit, inspect the ELF and test the target. The checked SDK
+  emulates some sub-word accesses, but unsupported cases can panic.
+- **Variant B ignores `COMPACT_TYPES` for placed state types** — its fields
+  are widened to words. Variant A can use compact fields in DRAM; exact memory
+  usage depends on region count and options.
+- **Compact boundaries** — with `MXR_COMPACT_TYPES=y` and DRAM state, the
+  4-byte-aligned boundary must fit in 16 bits. State-in-IRAM uses word-sized
+  fields and is exempt from this particular compact limit.
 - **`MXR_CANARY` costs 8 bytes per block** and inflates the cluster size of
   every size class; with an aggressive small-class layout (e.g. only 8% of the
   arena below 128 B) the small region can be starved and allocations start
@@ -653,84 +721,130 @@ I mxr_malloc: stats: fail_mem=0 fail_table=0 invalid_free=0
 - **IRAM fb region_for_size** — no implicit fallback to first/last region;
   a misconfigured layout that leaves a size hole will return `NULL` for
   that size class instead of silently using a wrong region.
-- **`MXR_DESC_DYNAMIC` requires tables in DRAM** — it carves the table from
-  the heap tail, so it is unavailable with `MXR_DESC_IN_IRAM_*`.
+- **`MXR_DESC_DYNAMIC` requires DRAM table placement** — it carves the table
+  from the heap tail. Growth requires enough free tail space and a full chunk;
+  it can fail before reaching the configured ceiling.
+- **Concurrency and cache-off** — do not free or reallocate the same pointer
+  concurrently without application-level synchronization. `mxr_init()`,
+  diagnostics and dump are not cache-off APIs. Even with the alloc-family
+  IRAM option, physical cache-off, WiFi/NMI stress and lock latency still need
+  on-device testing. An IRAM attribute by itself is not a proof of safety.
+- **Tests and manifest** — the checked-in host regression script and
+  `SHA256SUMS` need maintenance; see [Testing](#-testing).
 
 ## 📁 Project Structure
 
 ```
 MXR-MALLOC/
-├── README.md
-├── LICENSE
-├── index.html                    # interactive simulator (same Kconfig model)
-├── logo-full.svg
-├── logo-full-light.svg
-└── mxr_malloc/
-    ├── CMakeLists.txt            # Build system, region validation, linker wraps
-    ├── Kconfig.projbuild         # All configuration options
-    ├── include/
-    │   └── mxr_malloc.h          # Public API, status/region types, IRAM barriers
-    ├── ld/
-    │   └── mxr_sections.lf       # Linker-script template (.iram0.bss support)
-    ├── mxr_malloc.c              # Core allocator
-    ├── mxr_heap_wrap.c           # Linker --wrap integration layer
-    ├── mxr_heap_compat.c         # Direct heap_caps_* replacement
-    └── mxr_heap_port.c           # Standard libc replacement
+├── README.md, LICENSE, SHA256SUMS
+├── index.html                    # Interactive allocator simulator
+├── logo-full.svg, logo-full-light.svg
+├── mxr_malloc/                   # Copy this directory as the SDK component
+│   ├── CMakeLists.txt            # Component registration, validation, wraps
+│   ├── Kconfig.projbuild         # Configuration options
+│   ├── include/mxr_malloc.h      # Public API and state/region types
+│   ├── ld/mxr_sections.lf        # IRAM-BSS linker fragment
+│   ├── mxr_malloc.c              # Core allocator
+│   ├── mxr_heap_wrap.c           # Linker --wrap integration
+│   ├── mxr_heap_compat.c         # Direct SDK heap compatibility layer
+│   └── mxr_heap_port.c           # Standard libc replacement
+├── examples/validation/          # Target smoke and opt-in cache-off test
+├── tests/                        # Host regressions, compile matrix, ELF checks
+├── tools/check_iram_widths.py    # Source-level IRAM width audit
+├── docs/                         # Historical audit, validation and evidence
+└── artifacts/validation/         # Saved ELF/BIN/map build evidence
 ```
 
-`tools/check_iram_widths.py` is the optional IRAM-width audit used in CI (see
-[IRAM safety](#-iram-safety)).
+The saved artifacts are evidence for a recorded build, not universal firmware
+to flash to an arbitrary board or proof of hardware execution.
 
 ## 🧪 Testing
 
-### On target
+### Example usage
 
 ```c
+#include <stdint.h>
 #include "mxr_malloc.h"
 
 void app_main(void)
 {
+    /* In an integrated build heap initialization is normally hooked at boot. */
     mxr_init();
-    mxr_dump();
 
-    void *ptrs[128];
-    for (int i = 0; i < 128; i++) {
-        ptrs[i] = mxr_malloc(16 + i * 8);
-    }
-    for (int i = 0; i < 128; i++) {
-        mxr_free(ptrs[i]);
+    /* Byte-addressable, DMA-capable data stays in DRAM. */
+    void *dma_buf = mxr_malloc_caps(512, MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+    if (dma_buf) {
+        /* Use the buffer, then release it. */
+        mxr_free(dma_buf);
     }
 
-    // EXEC allocation — hard-bound to [0, reserve)
-    void *exec = mxr_malloc_caps(256, MALLOC_CAP_EXEC);
+    /* Soft IRAM preference: may fall back to DRAM or return NULL. */
+    uint32_t *words = mxr_malloc_caps(64 * sizeof(*words),
+                                     MALLOC_CAP_32BIT | MXR_CAP_PREFER_IRAM);
+    if (words) {
+        for (unsigned i = 0; i < 64; ++i) words[i] = i; /* word access only */
+        mxr_free(words);
+    }
 
-    // Soft placement hint — IRAM first, DRAM as fallback
-    void *audio = mxr_malloc_caps(1024, MALLOC_CAP_32BIT | MXR_CAP_PREFER_IRAM);
-
+    mxr_status_t status;
+    mxr_get_status(&status);
     mxr_dump();
 }
 ```
 
+### Validation status
+
+The repository includes historical **build/link and disassembly evidence** for
+one WRAP validation build using the SDK and compiler above, plus an eight-case
+compile-only matrix. The cache-off variant was linked but **not run**. These
+saved results are not a fresh build of every current configuration, nor proof
+of runtime behavior. COMPAT/PORT require their own full project link. The ELF
+checker follows resolved normal-path direct and literal-loaded calls, but
+excludes the SDK `ets_printf` panic path and does not prove pointer-derived
+data references, ROM internals or asynchronous ISR/NMI behavior.
+
+Physical ESP8266 cache-off execution, dynamic-table growth under load,
+concurrency/WiFi/NMI stress and lock-latency measurements remain to be done.
+Follow [docs/VALIDATION.md](docs/VALIDATION.md), especially its destructive-test
+precautions and the exact scope of the ELF checker.
+
+### Current host checks
+
+```bash
+python3 tools/check_iram_widths.py mxr_malloc/
+python3 tests/regressions.py
+```
+
+The source-level IRAM-width auditor reports no violations in the current
+checkout. **The checked-in `tests/regressions.py` currently fails before running
+the tests:** its function extractor does not accept the `int16_t` return type
+of `mxr_parse_region_config`. After updating the extractor, its invalid-parser
+expectations must also be changed from `0` to `-1` to match the current code.
+`docs/verification/regressions.txt` is historical evidence, not a current PASS.
+The target matrix and ELF checks have additional SDK/toolchain requirements;
+see their script headers and [docs/VALIDATION.md](docs/VALIDATION.md).
+
+`SHA256SUMS` is also a historical/stale manifest: current files do not all match
+it and it names a linker template that is no longer present. Do not use it as
+an integrity check until it has been reviewed and regenerated for the actual
+release contents (including any updated README).
+
 ### In the browser
 
-`index.html` is a full interactive simulator of the allocator (region geometry,
-cross-region guards, quick-fit hint, binning, canary, DFD, dynamic descriptor
-tables, and the placement choices above). Open it in a browser, or serve it:
+`index.html` provides an interactive model of region geometry, cross-region
+guards, quick-fit hints, binning, canaries, DFD, dynamic descriptor tables and
+placement choices. It is an educational simulation, not the firmware or a
+validation test. Open it in a browser, or serve it:
 
 ```bash
 python3 -m http.server 8000   # then http://localhost:8000/index.html
 ```
 
-Its settings panel mirrors `Kconfig.projbuild`, including
-**Descriptor table placement** and **Allocator state placement** (A/B), and can
-subtract the static state/tables from the arena budgets so the simulated arena
-matches a real build.
-
-### Static audit
-
-```bash
-python3 tools/check_iram_widths.py mxr_malloc/
-```
+Its settings panel includes **Descriptor table placement** and **Allocator
+state placement** (A/B). Simulator defaults can differ from current Kconfig:
+for example, `MXR_DEFAULT_DRAM_ONLY` starts unchecked in the page but defaults
+to `y` in the component. Set the options to match your build; simulated arena
+sizes and results are approximate.
 
 ## 📜 License
 
