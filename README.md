@@ -824,10 +824,6 @@ expectations must also be changed from `0` to `-1` to match the current code.
 The target matrix and ELF checks have additional SDK/toolchain requirements;
 see their script headers and [docs/VALIDATION.md](docs/VALIDATION.md).
 
-`SHA256SUMS` is also a historical/stale manifest: current files do not all match
-it and it names a linker template that is no longer present. Do not use it as
-an integrity check until it has been reviewed and regenerated for the actual
-release contents (including any updated README).
 
 ### In the browser
 
